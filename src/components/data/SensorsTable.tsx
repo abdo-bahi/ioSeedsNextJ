@@ -76,7 +76,7 @@ const emptyForm: SensorForm = {
   latitude: "36.4703",
   longitude: "2.8277",
   minAnalogue: "0",
-  maxAnalogue: "1023",
+  maxAnalogue: "4095", // ESP32 ADC range (was 1023, which clamped readings to 100%)
   minToConvertValue: "0",
   maxToConvertValue: "100",
   unit: "%",

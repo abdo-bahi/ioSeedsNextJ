@@ -515,11 +515,11 @@ export function MCUsTable({
                     />
                   </td>
                   <td className="px-4 py-3.5 text-[12px] text-foreground">
-                    {mcu.batteryPercent !== undefined ? (
+                    {mcu.batteryPercent != null ? (
                       <Badge
                         className={mcu.batteryPercent < 20 ? "bg-[#D95F5F] text-white" : "bg-[#E6F7ED] text-[#2D8653]"}
                       >
-                        {mcu.batteryPercent}%
+                        {Math.round(mcu.batteryPercent)}%
                       </Badge>
                     ) : (
                       <Badge className="bg-muted text-muted-foreground">—</Badge>

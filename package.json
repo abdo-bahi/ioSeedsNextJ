@@ -5,6 +5,8 @@
   "scripts": {
     "dev": "next dev",
     "worker": "tsx mqtt-worker/index.ts",
+    "debug:hw": "tsx scripts/mqtt-debug.ts",
+    "sync:fw": "node scripts/sync-firmware.mjs",
     "dev:all": "concurrently \"npm run dev\" \"npm run worker\"",
     "build": "next build",
     "start": "next start",

@@ -9,6 +9,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../generated/prisma/client";
 import type { MCU } from "../generated/prisma/client";
 import { notify } from "../src/lib/notifications";
+import { convertRawToPhysical } from "../src/lib/sensor-conversion";
 
 import http from "http";
 
@@ -159,11 +160,13 @@ async function setMCUPresence(
   const event = status === "ONLINE" ? ("ON" as const)
     : status === "OFFLINE" ? ("OFF" as const) : status; // SLEEPING / ERROR
 
+    console.log('***********battery mcu'+batteryPercent);
+
   await prisma.mCU.update({
     where: { id: mcu.id },
     // The watchdog flags a device OFFLINE without any inbound message —
     // keep the real lastSeenAt instead of overwriting it with the flag time.
-    data: {
+    data: { 
       status,
       ...(source !== "watchdog" ? { lastSeenAt: new Date() } : {}),
       ...(batteryPercent !== undefined ? { batteryPercent } : {}),
@@ -289,7 +292,7 @@ client.on("message", async (topic, payload) => {
 
 // ── 1. Sensor data handler ─────────────────────────────────────────
 async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
-  console.log(`🌱 Sensor ${sensorId}: ${data.value}${data.rawValue}`);
+  console.log(`🌱 Sensor ${sensorId}: value=${data.value} raw=${data.rawValue}`);
 
   // Verify sensor belongs to this MCU
   const sensor = await prisma.sensor.findFirst({
@@ -301,11 +304,41 @@ async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
     return;
   }
 
-  // Save reading
+  // ── Convert raw ADC → physical value using the APP configuration ──
+  // The ESP only sends the raw reading; the sensor's min/max analogue and
+  // converted ranges (set in the app) are the source of truth.
+  const rawValue =
+    data.rawValue !== undefined && data.rawValue !== null && data.rawValue !== ""
+      ? Number(data.rawValue)
+      : null;
+  const reportedValue =
+    data.value !== undefined && data.value !== null && data.value !== ""
+      ? Number(data.value)
+      : null;
+
+  const value =
+    sensor.rowValueConversion && rawValue !== null && Number.isFinite(rawValue)
+      ? convertRawToPhysical(
+          rawValue,
+          sensor.minAnalogue,
+          sensor.maxAnalogue,
+          sensor.minToConvertValue,
+          sensor.maxToConvertValue
+        )
+      : reportedValue ?? rawValue;
+
+  if (value === null || !Number.isFinite(value)) {
+    console.warn(`⚠️  Sensor ${sensorId} sent no usable value`);
+    return;
+  }
+
+  const unit = data.unit ?? sensor.unit ?? "";
+
+  // Save reading (converted value + raw ADC)
   await prisma.environmentData.create({
     data: {
-      value: parseFloat(String(data.value)),
-      rawValue: data.rawValue != null ? parseFloat(String(data.rawValue)) : null,
+      value,
+      rawValue,
       fk_sensor: sensor.id,
       fk_action: null,
     },
@@ -313,6 +346,8 @@ async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
 
   // Track sensor liveness + battery level reported by the sensor
   const batteryPercent = parseBattery(data);
+  console.log('***********battery sensor'+batteryPercent);
+  
   await prisma.sensor.update({
     where: { id: sensor.id },
     data: {
@@ -327,13 +362,14 @@ async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
     sensorId:   sensor.id,
     sensorType: sensor.fk_sensorType,
     fieldId:    mcu.fk_irrigationField,
-    value:      data.value,
-    unit:       data.unit,
+    value,
+    rawValue,
+    unit,
     batteryPercent: batteryPercent ?? sensor.batteryPercent ?? null,
     timestamp:  new Date().toISOString(),
   })
 
-  console.log(`✅ Reading saved: ${sensor.name} = ${data.value}${data.unit}`);
+  console.log(`✅ Reading saved: ${sensor.name} = ${value}${unit} (raw ${rawValue})`);
 
   // Check thresholds
   const thresholds = await prisma.threshold.findMany({
@@ -341,14 +377,13 @@ async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
   });
 
   if (thresholds.length) {
-    const value = parseFloat(String(data.value));
     for (const t of thresholds) {
       if (t.minValue !== null && value < t.minValue) {
         await notify(
           {
             type:        "MIN_THRESHOLD",
             title:       "⚠️ Seuil min atteint",
-            message:     `${sensor.name} = ${data.value}${data.unit ?? ""} (seuil: ${t.minValue})`,
+            message:     `${sensor.name} = ${value}${unit} (seuil: ${t.minValue})`,
             fk_sensor:   sensor.id,
             fk_actuator: t.fk_actuator,
             fieldId:     mcu.fk_irrigationField,
@@ -362,7 +397,7 @@ async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
           {
             type:        "MAX_THRESHOLD",
             title:       "⚠️ Seuil max atteint",
-            message:     `${sensor.name} = ${data.value}${data.unit ?? ""} (seuil: ${t.maxValue})`,
+            message:     `${sensor.name} = ${value}${unit} (seuil: ${t.maxValue})`,
             fk_sensor:   sensor.id,
             fk_actuator: t.fk_actuator,
             fieldId:     mcu.fk_irrigationField,
@@ -390,6 +425,8 @@ async function handleActuatorState(mcu: MCU, actuatorId: string, data: MQTTData)
 
   const newState = data.state === true || data.state === "true";
   const batteryPercent = parseBattery(data);
+  console.log('***********battery actuator'+batteryPercent);
+
 
   // Update targetState optimistically — opening always restarts the countdown
   await prisma.actuator.update({
