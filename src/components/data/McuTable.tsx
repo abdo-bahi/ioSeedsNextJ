@@ -21,6 +21,7 @@ import {
   Eye,
   EyeOff,
   RefreshCw,
+  Wifi,
 } from "lucide-react";
 import { t, formatRelative, type I18nKey } from "@/i18n";
 import { usePermissions } from "@/hooks/use-permissions";
@@ -32,6 +33,10 @@ type McuForm = {
   name: string;
   macAddress: string;
   sleepingTime: string;
+  meshId: string;
+  isGateway: boolean;
+  maxHops: string;
+  reportIntervalSec: string;
   autoControlledIrrigation: boolean;
   isActive: boolean;
   fk_irrigationField: string;
@@ -41,6 +46,10 @@ const emptyForm: McuForm = {
   name: "",
   macAddress: "",
   sleepingTime: "30",
+  meshId: "",
+  isGateway: false,
+  maxHops: "4",
+  reportIntervalSec: "10",
   autoControlledIrrigation: true,
   isActive: true,
   fk_irrigationField: "",
@@ -133,6 +142,7 @@ function McuModal({
     initial ?? { ...emptyForm, fk_irrigationField: defaultFieldId }
   );
   const [macError, setMacError] = useState<string | undefined>();
+  const [meshError, setMeshError] = useState<string | undefined>();
   const [showKey, setShowKey] = useState(false);
 
   function set<K extends keyof McuForm>(key: K, val: McuForm[K]) {
@@ -144,6 +154,15 @@ function McuModal({
       setMacError(validateMac(form.macAddress));
       return;
     }
+    const mesh = form.meshId.trim();
+    if (!form.isGateway && mesh) {
+      const n = Number(mesh);
+      if (!Number.isInteger(n) || n < 1 || n > 65534) {
+        setMeshError(t("data.mcus.form.meshIdHint"));
+        return;
+      }
+    }
+    setMeshError(undefined);
     onSubmit({
       ...form,
       macAddress: form.macAddress.trim() ? normalizeMac(form.macAddress) : "",
@@ -277,6 +296,98 @@ function McuModal({
             />
           </div>
 
+          {/* ── Mesh (ESP-NOW) settings ── */}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex flex-col gap-1.5">
+              <Label className="text-[12px] text-muted-foreground">
+                {t("data.mcus.form.gateway")}
+              </Label>
+              <button
+                type="button"
+                onClick={() => set("isGateway", !form.isGateway)}
+                className={`h-9 w-full rounded-md border text-[13px] font-medium transition-colors ${
+                  form.isGateway
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-border bg-card text-muted-foreground"
+                }`}
+              >
+                {form.isGateway
+                  ? t("data.mcus.form.gatewayYes")
+                  : t("data.mcus.form.gatewayNo")}
+              </button>
+              <p className="text-[11px] text-muted-foreground">
+                {t("data.mcus.form.gatewayHint")}
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <Label className="text-[12px] text-muted-foreground">
+                {t("data.mcus.form.maxHops")}
+              </Label>
+              <Input
+                type="number"
+                min={1}
+                max={8}
+                value={form.maxHops}
+                disabled={!form.isGateway}
+                onChange={(e) => set("maxHops", e.target.value)}
+                className="border-border focus-visible:ring-primary disabled:opacity-50"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                {t("data.mcus.form.maxHopsHint")}
+              </p>
+            </div>
+          </div>
+
+          {!form.isGateway && (
+            <div className="flex flex-col gap-1.5">
+              <Label className="text-[12px] text-muted-foreground">
+                {t("data.mcus.form.meshId")}
+              </Label>
+              <Input
+                placeholder={t("data.mcus.form.meshIdPlaceholder")}
+                type="number"
+                min={1}
+                max={65534}
+                value={form.meshId}
+                onChange={(e) => {
+                  set("meshId", e.target.value);
+                  setMeshError(undefined);
+                }}
+                className={`border-border focus-visible:ring-primary ${
+                  meshError ? "border-[#D95F5F]" : ""
+                }`}
+              />
+              <p
+                className={`text-[11px] ${
+                  meshError ? "text-[#D95F5F]" : "text-muted-foreground"
+                }`}
+              >
+                {meshError ?? t("data.mcus.form.meshIdHint")}
+              </p>
+            </div>
+          )}
+
+          <div className="flex flex-col gap-1.5">
+            <Label className="text-[12px] text-muted-foreground">
+              {t("data.mcus.form.interval")}
+            </Label>
+            <Input
+              type="number"
+              min={2}
+              max={3600}
+              value={form.reportIntervalSec}
+              onChange={(e) => set("reportIntervalSec", e.target.value)}
+              className="border-border focus-visible:ring-primary"
+            />
+          </div>
+
+          {initial && !form.isGateway && form.meshId.trim() && (
+            <p className="text-[11px] text-muted-foreground">
+              {t("data.mcus.form.pairHint")}
+            </p>
+          )}
+
           {/* ── API Key section (edit mode only) ── */}
           {initial && (
             <div className="flex flex-col gap-2 p-3 rounded-lg border border-[#D95F5F]/30 bg-[#FDEAEA]/40">
@@ -308,7 +419,7 @@ function McuModal({
           </Button>
           <Button
             onClick={handleSubmit}
-            disabled={isLoading || !form.name || !!macError}
+            disabled={isLoading || !form.name || !!macError || !!meshError}
             className="bg-primary hover:bg-primary/90 text-white"
           >
             {isLoading
@@ -346,6 +457,10 @@ export function MCUsTable({
   const [confirmRegenTarget, setConfirmRegenTarget] = useState<string | null>(
     null
   );
+  // Shown above the table after a pairing window is opened.
+  const [pairingInfo, setPairingInfo] = useState<{
+    expiresAt: string;
+  } | null>(null);
 
   // ── Fetch MCUs ────────────────────────────────────────────────
   const { data: mcus, isLoading } = trpc.mcu.getAllMcus.useQuery(
@@ -362,6 +477,13 @@ export function MCUsTable({
 
   // ── Mutations ─────────────────────────────────────────────────
   const invalidate = () => utils.mcu.getAllMcus.invalidate();
+
+  const openPairing = trpc.mesh.openPairing.useMutation({
+    onSuccess: (data) => {
+      invalidate();
+      setPairingInfo({ expiresAt: String(data.expiresAt) });
+    },
+  });
 
   const create = trpc.mcu.create.useMutation({
     onSuccess: (data) => {
@@ -410,6 +532,12 @@ export function MCUsTable({
       sleepingTime: parseFloat(form.sleepingTime),
       autoControlledIrrigation: form.autoControlledIrrigation,
       isActive: form.isActive,
+      meshId: !form.isGateway && form.meshId.trim()
+        ? Number(form.meshId)
+        : undefined,
+      isGateway: form.isGateway,
+      maxHops: Number(form.maxHops) || 4,
+      reportIntervalSec: Number(form.reportIntervalSec) || 10,
     });
   }
 
@@ -423,6 +551,12 @@ export function MCUsTable({
       autoControlledIrrigation: form.autoControlledIrrigation,
       isActive: form.isActive,
       fk_irrigationField: form.fk_irrigationField || irrigationFieldId,
+      isGateway: form.isGateway,
+      maxHops: Number(form.maxHops) || 4,
+      reportIntervalSec: Number(form.reportIntervalSec) || 10,
+      ...(!form.isGateway && form.meshId.trim()
+        ? { meshId: Number(form.meshId) }
+        : {}),
     });
   }
 
@@ -431,19 +565,46 @@ export function MCUsTable({
   return (
     <div className="bg-card border border-border rounded-xl overflow-hidden">
       {/* ── Header ── */}
-      <div className="flex items-center justify-between px-5 py-3 border-b border-border">
+      <div className="flex items-center justify-between gap-2 px-5 py-3 border-b border-border">
         <p className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
           {t("data.mcus.title")}
         </p>
-        {canCreate && (
-          <Button
-            onClick={() => setAddOpen(true)}
-            className="bg-primary hover:bg-primary/90 text-white text-[12px] h-8 px-3 gap-1.5"
-          >
-            <Plus className="h-3.5 w-3.5" />{t("data.mcus.add")}
-          </Button>
-        )}
+        <div className="flex items-center gap-2">
+          {canUpdate && (
+            <Button
+              variant="outline"
+              onClick={() =>
+                openPairing.mutate({
+                  irrigationFieldId,
+                  seconds: 600,
+                })
+              }
+              disabled={openPairing.isPending}
+              className="border-border text-[12px] h-8 px-3 gap-1.5"
+            >
+              <Wifi className="h-3.5 w-3.5" />
+              {t("data.mcus.form.pairDevice")}
+            </Button>
+          )}
+          {canCreate && (
+            <Button
+              onClick={() => setAddOpen(true)}
+              className="bg-primary hover:bg-primary/90 text-white text-[12px] h-8 px-3 gap-1.5"
+            >
+              <Plus className="h-3.5 w-3.5" />{t("data.mcus.add")}
+            </Button>
+          )}
+        </div>
       </div>
+
+      {/* ── Pairing window banner ── */}
+      {pairingInfo && new Date(pairingInfo.expiresAt) > new Date() && (
+        <div className="px-5 py-2 text-[12px] bg-[#E6F7ED] text-[#2D8653] border-b border-border">
+          {t("data.mcus.form.pairingOpen", {
+            time: new Date(pairingInfo.expiresAt).toLocaleTimeString(),
+          })}
+        </div>
+      )}
 
       {/* ── Table ── */}
       <div className="overflow-x-auto">
@@ -453,6 +614,7 @@ export function MCUsTable({
               {[
                 "data.mcus.columns.name",
                 "data.mcus.columns.mac",
+                "data.mcus.columns.mesh",
                 "data.mcus.columns.mode",
                 "data.mcus.columns.sleep",
                 "data.mcus.columns.status",
@@ -473,7 +635,7 @@ export function MCUsTable({
             {isLoading &&
               [...Array(3)].map((_, i) => (
                 <tr key={i} className="border-b border-[#F0F7F3] animate-pulse">
-                  {[...Array(8)].map((_, j) => (
+                  {[...Array(9)].map((_, j) => (
                     <td key={j} className="px-4 py-3.5">
                       <div className="h-3 bg-green-soft rounded w-16" />
                     </td>
@@ -495,6 +657,34 @@ export function MCUsTable({
                   {/* MAC */}
                   <td className="px-4 py-3.5 font-mono text-[11px] text-muted-foreground">
                     {mcu.macAddress ?? "—"}
+                  </td>
+
+                  {/* Mesh ID + config sync */}
+                  <td className="px-4 py-3.5">
+                    {mcu.isGateway ? (
+                      <Badge className="bg-[#E6F7ED] text-[#2D8653] text-[10px]">
+                        GW
+                      </Badge>
+                    ) : mcu.meshId != null ? (
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[12px] text-foreground">
+                          #{mcu.meshId}
+                        </span>
+                        <span
+                          className={`inline-block h-2 w-2 rounded-full ${
+                            mcu.reportedConfigVersion != null &&
+                            mcu.reportedConfigVersion >= mcu.configVersion
+                              ? "bg-[#4CAF7D]"
+                              : "bg-[#E0A800]"
+                          }`}
+                          title={`v${mcu.configVersion} / ${
+                            mcu.reportedConfigVersion ?? "—"
+                          }`}
+                        />
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground">—</span>
+                    )}
                   </td>
 
                   {/* Mode */}
@@ -560,7 +750,7 @@ export function MCUsTable({
             {!isLoading && mcus?.length === 0 && (
               <tr>
                 <td
-                  colSpan={8}
+                  colSpan={9}
                   className="px-4 py-8 text-center text-[13px] text-muted-foreground"
                 >
                   {t("data.mcus.empty")}
@@ -603,6 +793,10 @@ export function MCUsTable({
             name: editMcu.name ?? "",
             macAddress: editMcu.macAddress ?? "",
             sleepingTime: String(editMcu.sleepingTime),
+            meshId: editMcu.meshId != null ? String(editMcu.meshId) : "",
+            isGateway: Boolean(editMcu.isGateway),
+            maxHops: String(editMcu.maxHops ?? 4),
+            reportIntervalSec: String(editMcu.reportIntervalSec ?? 10),
             autoControlledIrrigation: editMcu.autoControlledIrrigation,
             isActive: editMcu.isActive,
             fk_irrigationField: editMcu.fk_irrigationField ?? irrigationFieldId,

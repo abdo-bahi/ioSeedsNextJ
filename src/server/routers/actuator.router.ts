@@ -4,7 +4,7 @@ import { prisma } from "../../../prisma/lib/prisma";
 import { publishToMCU } from "@/lib/mqtt-publish";
 import { notify } from "@/lib/notifications";
 import { TRPCError } from "@trpc/server";
-import { syncActuatorsToMCU } from "./device-sync";
+import { syncActuatorsToMCU, syncMeshConfigToMCU } from "./device-sync";
 import { macAddressZ } from "./sensor.router";
 import { audit } from "../../lib/audit";
 import { assertCan } from "@/lib/permissions";
@@ -37,6 +37,8 @@ export const actuatorRouter = router({
           lastSeenAt: true,
           isActive: true,
           fk_mcu: true,
+          meshActuatorId: true,
+          meshPin: true,
           actuatorType: { select: { name: true } },
           actions: {
             orderBy: { createdAt: "desc" },
@@ -78,6 +80,8 @@ export const actuatorRouter = router({
           batteryPercent: true,
           isActive: true,
           fk_mcu: true,
+          meshActuatorId: true,
+          meshPin: true,
           mcu: {
             select: {
               id: true,
@@ -110,6 +114,8 @@ export const actuatorRouter = router({
         isActive: a.isActive,
         batteryPercent: a.batteryPercent,
         fk_mcu: a.fk_mcu,
+        meshActuatorId: a.meshActuatorId ?? null,
+        meshPin: a.meshPin ?? null,
         mcuName: a.mcu?.name ?? "—",
         mcuStatus: a.mcu?.status ?? "OFFLINE",
         fieldName: a.mcu?.irrigationField?.name ?? "—",
@@ -156,6 +162,19 @@ export const actuatorRouter = router({
       const farmId = actuator.mcu.irrigationField.FarmingUnit!.id;
       const fieldId = actuator.mcu.fk_irrigationField;
       const mcuId = actuator.fk_mcu!;
+      const meshId = actuator.mcu.meshId;
+
+      // Mesh downlinks carry a 16-bit command id. Allocate the next one for this
+      // MCU; each retry reuses it so the node does not execute the command twice.
+      let meshCmdId: number | null = null;
+      if (meshId !== null) {
+        const last = await prisma.actions.findFirst({
+          where: { actuator: { fk_mcu: mcuId }, meshCmdId: { not: null } },
+          orderBy: { meshCmdId: "desc" },
+          select: { meshCmdId: true },
+        });
+        meshCmdId = ((last?.meshCmdId ?? 0) + 1) % 65536;
+      }
 
       // Create action record — this is the dashboard → MCU command,
       // initially WAITING until the MCU acknowledges it.
@@ -166,6 +185,7 @@ export const actuatorRouter = router({
           fk_actuator: input.actuatorId,
           fk_user:     ctx.user.id,   // ← set = manual
           cmdStatus:   "WAITING",
+          ...(meshCmdId !== null ? { meshCmdId, meshAttempts: 1 } : {}),
         },
       });
 
@@ -178,16 +198,29 @@ export const actuatorRouter = router({
         },
       });
 
-      // ✅ Publish via worker HTTP (retained → broker keeps the latest state)
-      await publishToMCU(
-        `irrigation/${farmId}/${fieldId}/${mcuId}/actuator/${input.actuatorId}/cmd`,
-        {
-          commandId: action.id,
-          actuatorId: input.actuatorId,
-          targetState: input.newState,
-        },
-        { retain: true }
-      );
+      // ✅ Publish via worker HTTP
+      if (meshId !== null && meshCmdId !== null) {
+        // ESP-NOW mesh: gateway forwards it to the node. Never retained — a
+        // retained command would re-run after a gateway reboot.
+        await publishToMCU(`irrigation/${farmId}/${fieldId}/mesh/down`, {
+          cmd: "command",
+          id: meshId,
+          actuatorId: actuator.meshActuatorId ?? 0,
+          cmdId: meshCmdId,
+          action: input.newState ? 1 : 0,
+        });
+      } else {
+        // Direct MQTT node: retained → broker keeps the latest state.
+        await publishToMCU(
+          `irrigation/${farmId}/${fieldId}/${mcuId}/actuator/${input.actuatorId}/cmd`,
+          {
+            commandId: action.id,
+            actuatorId: input.actuatorId,
+            targetState: input.newState,
+          },
+          { retain: true }
+        );
+      }
 
       await notify({
         type:        "ACTUATOR_MANUAL",
@@ -213,13 +246,40 @@ export const actuatorRouter = router({
         isActive: z.boolean().default(true),
         fk_mcu: z.string().optional(),
         fk_actuatorType: z.string().optional(),
+        meshActuatorId: z.number().int().min(1).max(255).optional(),
+        meshPin: z.number().int().min(0).max(48).optional(),
       })
     )
     .mutation(async ({ input, ctx }) => {
       const fieldId = await resolveActuatorField(input.fk_mcu);
       await assertCan(ctx.user.id, "actuator", fieldId, "canCreate");
 
-      const created = await prisma.actuator.create({ data: input });
+      // Auto-assign a free wire slot + default pin on the node.
+      let meshActuatorId = input.meshActuatorId;
+      let meshPin = input.meshPin;
+      if (input.fk_mcu) {
+        if (meshActuatorId === undefined) {
+          const last = await prisma.actuator.findFirst({
+            where: { fk_mcu: input.fk_mcu, meshActuatorId: { not: null } },
+            orderBy: { meshActuatorId: "desc" },
+            select: { meshActuatorId: true },
+          });
+          const next = (last?.meshActuatorId ?? 0) + 1;
+          if (next > 255) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Ce MCU a déjà 255 actionneurs mesh." });
+          }
+          meshActuatorId = next;
+        }
+        if (meshPin === undefined) meshPin = 25;
+      }
+
+      const created = await prisma.actuator.create({
+        data: {
+          ...input,
+          ...(meshActuatorId !== undefined ? { meshActuatorId } : {}),
+          ...(meshPin !== undefined ? { meshPin } : {}),
+        },
+      });
 
       await audit({
         tableName: "Actuator",
@@ -231,12 +291,17 @@ export const actuatorRouter = router({
           fk_mcu: created.fk_mcu ?? null,
           actuatorType: created.fk_actuatorType ?? null,
           targetState: created.targetState,
+          meshActuatorId: created.meshActuatorId ?? null,
+          meshPin: created.meshPin ?? null,
         },
         fk_user: ctx.user.id,
       });
 
       // Publish the refreshed actuator list to the MCU (retained)
-      if (created.fk_mcu) await syncActuatorsToMCU(created.fk_mcu);
+      if (created.fk_mcu) {
+        await syncActuatorsToMCU(created.fk_mcu);
+        if (created.meshActuatorId !== null) await syncMeshConfigToMCU(created.fk_mcu);
+      }
 
       return created;
     }),
@@ -255,6 +320,8 @@ export const actuatorRouter = router({
         isActive: z.boolean().optional(),
         fk_mcu: z.string().optional(),
         fk_actuatorType: z.string().optional(),
+        meshActuatorId: z.number().int().min(1).max(255).optional(),
+        meshPin: z.number().int().min(0).max(48).optional(),
       })
     )
     .mutation(async ({ input, ctx }) => {
@@ -272,6 +339,8 @@ export const actuatorRouter = router({
           targetState: true,
           toggleTimeLimit: true,
           fk_actuatorType: true,
+          meshActuatorId: true,
+          meshPin: true,
         },
       });
 
@@ -279,7 +348,33 @@ export const actuatorRouter = router({
       const fieldId = await resolveActuatorField(prev?.fk_mcu);
       await assertCan(ctx.user.id, "actuator", fieldId, "canUpdate");
 
-      const updated = await prisma.actuator.update({ where: { id }, data });
+      const movingMcu = data.fk_mcu !== undefined && data.fk_mcu !== prev?.fk_mcu;
+
+      let meshActuatorId = data.meshActuatorId;
+      let meshPin = data.meshPin;
+      if (movingMcu && data.fk_mcu) {
+        if (meshActuatorId === undefined) {
+          const last = await prisma.actuator.findFirst({
+            where: { fk_mcu: data.fk_mcu, meshActuatorId: { not: null } },
+            orderBy: { meshActuatorId: "desc" },
+            select: { meshActuatorId: true },
+          });
+          meshActuatorId = (last?.meshActuatorId ?? 0) + 1;
+          if (meshActuatorId > 255) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Ce MCU a déjà 255 actionneurs mesh." });
+          }
+        }
+        if (meshPin === undefined && prev?.meshPin == null) meshPin = 25;
+      }
+
+      const updated = await prisma.actuator.update({
+        where: { id },
+        data: {
+          ...data,
+          ...(meshActuatorId !== undefined ? { meshActuatorId } : {}),
+          ...(meshPin !== undefined ? { meshPin } : {}),
+        },
+      });
 
       await audit({
         tableName: "Actuator",
@@ -296,6 +391,8 @@ export const actuatorRouter = router({
           toggleTimeLimit: updated.toggleTimeLimit ?? null,
           fk_mcu: updated.fk_mcu ?? null,
           actuatorType: updated.fk_actuatorType ?? null,
+          meshActuatorId: updated.meshActuatorId ?? null,
+          meshPin: updated.meshPin ?? null,
         },
         fk_user: ctx.user.id,
       });
@@ -305,6 +402,18 @@ export const actuatorRouter = router({
       if (prev?.fk_mcu) mcus.add(prev.fk_mcu);
       if (updated.fk_mcu) mcus.add(updated.fk_mcu);
       await Promise.all([...mcus].map((m) => syncActuatorsToMCU(m)));
+
+      // The node only needs a new CONFIG when its actuator wiring/IDs changed.
+      const meshChanged =
+        data.meshActuatorId !== undefined ||
+        data.meshPin !== undefined ||
+        data.isActive !== undefined ||
+        movingMcu ||
+        (data.fk_actuatorType !== undefined &&
+          data.fk_actuatorType !== prev?.fk_actuatorType);
+      if (meshChanged) {
+        await Promise.all([...mcus].map((m) => syncMeshConfigToMCU(m)));
+      }
 
       return updated;
     }),
@@ -338,6 +447,9 @@ export const actuatorRouter = router({
         fk_user: ctx.user.id,
       });
 
-      if (prev?.fk_mcu) await syncActuatorsToMCU(prev.fk_mcu);
+      if (prev?.fk_mcu) {
+        await syncActuatorsToMCU(prev.fk_mcu);
+        await syncMeshConfigToMCU(prev.fk_mcu);
+      }
     }),
 });

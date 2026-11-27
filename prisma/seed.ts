@@ -93,10 +93,10 @@ const main = async () => {
   // ─── SensorTypes + ActuatorTypes ──────────────────────────────
   await prisma.sensorType.createMany({
     data: [
-      { name: "soil_moisture", description: "Soil moisture sensor (%)" },
-      { name: "temperature",   description: "Temperature sensor (°C)" },
-      { name: "humidity",      description: "Air humidity sensor (%)" },
-      { name: "flow_rate",     description: "Water flow rate (L/min)" },
+      { name: "soil_moisture", description: "Soil moisture sensor (%)", meshDriver: "ANALOG" },
+      { name: "temperature",   description: "Temperature sensor (°C)",  meshDriver: "DHT_TEMP" },
+      { name: "humidity",      description: "Air humidity sensor (%)",  meshDriver: "DHT_HUMIDITY" },
+      { name: "flow_rate",     description: "Water flow rate (L/min)",  meshDriver: "ANALOG" },
     ],
     skipDuplicates: true,
   })
@@ -200,6 +200,7 @@ const main = async () => {
       sleepingTime: 30, macAddress: "AA:BB:CC:DD:EE:01",
       autoControlledIrrigation: true, isActive: true,
       apiKeyHash: "demo-api-key-hash-a1", status: "ONLINE",
+      meshId: 1, reportIntervalSec: 10,
       fk_irrigationField: parcelleA.id,
     },
   })
@@ -211,6 +212,7 @@ const main = async () => {
       sleepingTime: 60, macAddress: "AA:BB:CC:DD:EE:02",
       autoControlledIrrigation: false, isActive: true,
       apiKeyHash: "demo-api-key-hash-b1", status: "SLEEPING",
+      meshId: 2, reportIntervalSec: 30,
       fk_irrigationField: parcelleB.id,
     },
   })
@@ -222,6 +224,7 @@ const main = async () => {
       sleepingTime: 45, macAddress: "AA:BB:CC:DD:EE:03",
       autoControlledIrrigation: true, isActive: false,
       apiKeyHash: "demo-api-key-hash-c1", status: "OFFLINE",
+      meshId: 3, reportIntervalSec: 60,
       fk_irrigationField: parcelleC.id,
     },
   })
@@ -236,6 +239,7 @@ const main = async () => {
       latitude: 36.4703, longitude: 2.8277,
       minAnalogue: 0, maxAnalogue: 1023, minToConvertValue: 0, maxToConvertValue: 100, isActive: true,
       unit: "%", rowValueConversion: true,
+      meshSensorId: 1, meshPin: 32,
       fk_mcu: mcuA.id, fk_sensorType: "soil_moisture",
     },
   })
@@ -247,6 +251,7 @@ const main = async () => {
       latitude: 36.4704, longitude: 2.8278,
       minAnalogue: 0, maxAnalogue: 1023, minToConvertValue: 0, maxToConvertValue: 60, isActive: true,
       unit: "°C", rowValueConversion: true,
+      meshSensorId: 2, meshPin: 22,
       fk_mcu: mcuA.id, fk_sensorType: "temperature",
     },
   })
@@ -258,6 +263,7 @@ const main = async () => {
       latitude: 36.4710, longitude: 2.8290,
       minAnalogue: 0, maxAnalogue: 1023, minToConvertValue: 0, maxToConvertValue: 100, isActive: true,
       unit: "%", rowValueConversion: true,
+      meshSensorId: 1, meshPin: 32,
       fk_mcu: mcuB.id, fk_sensorType: "soil_moisture",
     },
   })
@@ -269,6 +275,7 @@ const main = async () => {
       latitude: 36.4720, longitude: 2.8310,
       minAnalogue: 0, maxAnalogue: 1023, minToConvertValue: 0, maxToConvertValue: 100, isActive: true,
       unit: "%", rowValueConversion: true,
+      meshSensorId: 1, meshPin: 32,
       fk_mcu: mcuC.id, fk_sensorType: "soil_moisture",
     },
   })
@@ -282,6 +289,7 @@ const main = async () => {
       name: "Valve-A1", macAddress: "AA:BB:CC:DD:EE:21",
       latitude: 36.4703, longitude: 2.8277,
       targetState: false, isActive: true,
+      meshActuatorId: 1, meshPin: 25,
       fk_mcu: mcuA.id, fk_actuatorType: "drip_valve",
     },
   })

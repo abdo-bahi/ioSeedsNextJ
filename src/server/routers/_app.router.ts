@@ -6,6 +6,7 @@ import { farmingUnitRouter } from "./farmingUnit.router"
 import { fieldRouter } from "./field.router"
 import { irrigationFieldRouter } from "./irrigationField.router"
 import { mcuRouter } from "./mcu.router"
+import { meshRouter } from "./mesh.router"
 import { notificationRouter } from "./notification.router"
 import { rbacRouter } from "./rbac.router"
 import { scheduleRouter } from "./schedule.router"
@@ -19,6 +20,7 @@ export const appRouter = router({
   irrigationField:  irrigationFieldRouter,
   sensor: sensorRouter,
   mcu: mcuRouter,
+  mesh: meshRouter,
   actuator: actuatorRouter,
   activity: activityRouter,
   schedule: scheduleRouter,

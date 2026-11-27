@@ -7,6 +7,7 @@ import { publishToMCU } from "@/lib/mqtt-publish";
 import { TRPCError } from "@trpc/server";
 import { audit } from "../../lib/audit";
 import { assertCan } from "@/lib/permissions";
+import { meshCfg, meshTopic } from "@/lib/mesh-config";
 
 const MCUStatusZ = z.enum(["ONLINE", "OFFLINE", "SLEEPING", "ERROR"]);
 
@@ -41,6 +42,13 @@ export const mcuRouter = router({
           createdAt: true,
           fk_irrigationField: true,
           updatedAt: true,
+          // mesh identity / config state
+          meshId: true,
+          isGateway: true,
+          maxHops: true,
+          configVersion: true,
+          reportedConfigVersion: true,
+          reportIntervalSec: true,
           // sensor + actuator counts
           _count: {
             select: {
@@ -64,10 +72,29 @@ export const mcuRouter = router({
         macAddress: macAddressZ,
         autoControlledIrrigation: z.boolean().default(true),
         isActive: z.boolean().default(true),
+        // Mesh: numeric ID flashed into the board (1..65534), unique per field.
+        meshId: z.number().int().min(1).max(65534).optional(),
+        // The field gateway is an MCU too: it bridges MQTT and has no meshId.
+        isGateway: z.boolean().default(false),
+        maxHops: z.number().int().min(1).max(8).default(4),
+        reportIntervalSec: z.number().int().min(2).max(3600).default(10),
       })
     )
     .mutation(async ({ input, ctx }) => {
       await assertCan(ctx.user.id, "mcu", input.fk_irrigationField, "canCreate")
+
+      // One field gateway per field: it owns the MQTT bridge and the hop limit.
+      if (input.isGateway) {
+        const existingGateway = await prisma.mCU.count({
+          where: { fk_irrigationField: input.fk_irrigationField, isGateway: true },
+        });
+        if (existingGateway > 0) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Ce champ a déjà un MCU passerelle.",
+          });
+        }
+      }
 
       // Auto-generate a secure apiKey — never ask user to provide it
       const apiKey = crypto.randomBytes(32).toString("hex");
@@ -76,13 +103,28 @@ export const mcuRouter = router({
         .update(apiKey)
         .digest("hex");
 
-      const mcu = await prisma.mCU.create({
-        data: {
-          ...input,
-          status: MCUStatus.OFFLINE, // ← always starts OFFLINE updated on connection
-          apiKeyHash,
-        },
-      });
+      let mcu;
+      try {
+        mcu = await prisma.mCU.create({
+          data: {
+            ...input,
+            // The field gateway has no mesh ID: it is not a mesh device.
+            ...(input.isGateway ? { meshId: null } : {}),
+            // A new node starts with a config the server wants it to hold.
+            configVersion: 1,
+            status: MCUStatus.OFFLINE, // ← always starts OFFLINE updated on connection
+            apiKeyHash,
+          },
+        });
+      } catch (e) {
+        if ((e as { code?: string }).code === "P2002") {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Ce meshId est déjà utilisé dans ce champ.",
+          });
+        }
+        throw e;
+      }
 
       await audit({
         tableName: "MCU",
@@ -94,6 +136,7 @@ export const mcuRouter = router({
           macAddress: input.macAddress ?? null,
           autoControlledIrrigation: input.autoControlledIrrigation,
           isActive: input.isActive,
+          meshId: mcu.meshId,
         },
         fk_user: ctx.user.id,
       });
@@ -114,6 +157,11 @@ export const mcuRouter = router({
         isActive: z.boolean().optional(),
         status: MCUStatusZ.optional(),
         fk_irrigationField: z.string(),
+        // Mesh settings: interval changes bump configVersion and are pushed.
+        meshId: z.number().int().min(1).max(65534).optional(),
+        isGateway: z.boolean().optional(),
+        maxHops: z.number().int().min(1).max(8).optional(),
+        reportIntervalSec: z.number().int().min(2).max(3600).optional(),
       })
     )
     .mutation(async ({ input, ctx }) => {
@@ -137,6 +185,39 @@ export const mcuRouter = router({
         const fieldId = prev.fk_irrigationField;
         const mcuId = prev.id;
 
+        // A bound board must be unpaired before its numeric ID can change.
+        if (data.meshId !== undefined && data.meshId !== prev.meshId && prev.macAddress) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Désappairez la carte (macAddress vide) avant de changer le meshId.",
+          });
+        }
+
+        // One field gateway per field.
+        if (data.isGateway === true && !prev.isGateway) {
+          const existingGateway = await prisma.mCU.count({
+            where: {
+              fk_irrigationField: prev.fk_irrigationField,
+              isGateway: true,
+              NOT: { id: prev.id },
+            },
+          });
+          if (existingGateway > 0) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Ce champ a déjà un MCU passerelle.",
+            });
+          }
+        }
+
+        // Interval is a node setting: bump the version so the node re-syncs.
+        const meshChanged =
+          data.reportIntervalSec !== undefined &&
+          data.reportIntervalSec !== prev.reportIntervalSec;
+        const meshIdChanged =
+          data.meshId !== undefined && data.meshId !== prev.meshId;
+        const maxHopsChanged =
+          data.maxHops !== undefined && data.maxHops !== prev.maxHops;
 
         // ✅ Publish via worker HTTP (retained → MCU gets the latest config on boot)
         if (data.sleepingTime !== undefined || data.autoControlledIrrigation !== undefined)
@@ -151,8 +232,50 @@ export const mcuRouter = router({
       
       const updated = await prisma.mCU.update({
           where: { id },
-          data,
+          data: {
+            ...data,
+            // The field gateway has no mesh ID: it is not a mesh device.
+            ...(data.isGateway === true ? { meshId: null } : {}),
+            ...(meshChanged ? { configVersion: { increment: 1 } } : {}),
+          },
         })
+
+      // Mesh CONFIG downlink (never retained: a stale command must not replay).
+      if ((meshChanged || meshIdChanged) && updated.meshId !== null) {
+        const sensors = await prisma.sensor.findMany({
+          where: { fk_mcu: updated.id, isActive: true, meshSensorId: { not: null } },
+          orderBy: { meshSensorId: "asc" },
+          select: {
+            id: true,
+            meshSensorId: true,
+            meshPin: true,
+            sensorType: { select: { meshDriver: true } },
+          },
+        });
+        const actuators = await prisma.actuator.findMany({
+          where: { fk_mcu: updated.id, isActive: true, meshActuatorId: { not: null } },
+          orderBy: { meshActuatorId: "asc" },
+          select: {
+            id: true,
+            meshActuatorId: true,
+            meshPin: true,
+          },
+        });
+        await publishToMCU(meshTopic(farmId, fieldId), {
+          cmd: "config",
+          id: updated.meshId,
+          cfg: meshCfg(updated, sensors, actuators),
+        });
+      }
+
+      // The gateway's hop limit is a retained field setting.
+      if (updated.isGateway && maxHopsChanged) {
+        await publishToMCU(
+          meshTopic(farmId, fieldId),
+          { cmd: "network", maxHops: updated.maxHops },
+          { retain: true }
+        );
+      }
 
       await audit({
         tableName: "MCU",
@@ -164,6 +287,7 @@ export const mcuRouter = router({
           macAddress: prev.macAddress ?? null,
           autoControlledIrrigation: prev.autoControlledIrrigation,
           isActive: prev.isActive,
+          meshId: prev.meshId,
         },
         newValue: {
           name: updated.name,
@@ -171,6 +295,7 @@ export const mcuRouter = router({
           macAddress: updated.macAddress ?? null,
           autoControlledIrrigation: updated.autoControlledIrrigation,
           isActive: updated.isActive,
+          meshId: updated.meshId,
         },
         fk_user: ctx.user.id,
       })

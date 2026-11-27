@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { protectedProc, publicProc, router } from "../trpc";
+import { TRPCError } from "@trpc/server";
 import { prisma } from "../../../prisma/lib/prisma";
-import { syncSensorsToMCU } from "./device-sync";
+import { syncMeshConfigToMCU, syncSensorsToMCU } from "./device-sync";
 import { resolveSensorValue } from "@/lib/sensor-conversion";
 import { audit } from "../../lib/audit";
 import { assertCan } from "@/lib/permissions";
@@ -14,6 +15,36 @@ async function resolveSensorField(fk_mcu: string | null | undefined): Promise<st
     select: { fk_irrigationField: true },
   });
   return mcu?.fk_irrigationField ?? "";
+}
+
+// Next free wire slot on a node (1..255). The node reports this short ID.
+async function nextMeshSensorId(fk_mcu: string): Promise<number> {
+  const last = await prisma.sensor.findFirst({
+    where: { fk_mcu, meshSensorId: { not: null } },
+    orderBy: { meshSensorId: "desc" },
+    select: { meshSensorId: true },
+  });
+  const next = (last?.meshSensorId ?? 0) + 1;
+  if (next > 255) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Ce MCU a déjà 255 capteurs mesh.",
+    });
+  }
+  return next;
+}
+
+// Default GPIO per driver: DHT data lines use 22 in the reference sketches,
+// analog probes use 32. The user can override it in the sensor form.
+async function defaultMeshPin(fk_sensorType: string | undefined): Promise<number> {
+  if (!fk_sensorType) return 32;
+  const type = await prisma.sensorType.findUnique({
+    where: { name: fk_sensorType },
+    select: { meshDriver: true },
+  });
+  return type?.meshDriver === "DHT_TEMP" || type?.meshDriver === "DHT_HUMIDITY"
+    ? 22
+    : 32;
 }
 
 // Optional MAC address: validates format, normalizes to uppercase "AA:BB:CC:DD:EE:FF"
@@ -161,6 +192,8 @@ export const sensorRouter = router({
           fk_sensorType: true,
           unit: true,
           sensorType: { select: { name: true } },
+          meshSensorId: true,
+          meshPin: true,
           environmentData: {
             orderBy: { createdAt: "desc" },
             take: 1,
@@ -188,6 +221,8 @@ export const sensorRouter = router({
         sensorType: s.fk_sensorType ?? "—",
         unit: s.unit,
         rowValueConversion: s.rowValueConversion,
+        meshSensorId: s.meshSensorId,
+        meshPin: s.meshPin,
         lastReading: s.environmentData[0] ?? null,
       }));
     }),
@@ -195,7 +230,7 @@ export const sensorRouter = router({
   // ── Get all sensor types ───────────────────────────────────────
   getTypes: publicProc.query(async () => {
     return prisma.sensorType.findMany({
-      select: { name: true, description: true },
+      select: { name: true, description: true, meshDriver: true },
     });
   }),
 
@@ -216,13 +251,31 @@ export const sensorRouter = router({
         isActive: z.boolean().default(true),
         fk_mcu: z.string().optional(),
         fk_sensorType: z.string().optional(),
+        // ESP-NOW report slot + hardware pin (0..48). Auto-assigned if omitted.
+        meshSensorId: z.number().int().min(1).max(255).optional(),
+        meshPin: z.number().int().min(0).max(48).optional(),
       })
     )
     .mutation(async ({ input, ctx }) => {
       const fieldId = await resolveSensorField(input.fk_mcu);
       await assertCan(ctx.user.id, "sensor", fieldId, "canCreate");
 
-      const created = await prisma.sensor.create({ data: input });
+      const meshSensorId =
+        input.meshSensorId ??
+        (input.fk_mcu ? await nextMeshSensorId(input.fk_mcu) : undefined);
+      const meshPin =
+        input.meshPin ??
+        (meshSensorId !== undefined
+          ? await defaultMeshPin(input.fk_sensorType)
+          : undefined);
+
+      const created = await prisma.sensor.create({
+        data: {
+          ...input,
+          ...(meshSensorId !== undefined ? { meshSensorId } : {}),
+          ...(meshPin !== undefined ? { meshPin } : {}),
+        },
+      });
 
       await audit({
         tableName: "Sensor",
@@ -239,7 +292,10 @@ export const sensorRouter = router({
       });
 
       // Publish the refreshed sensor list to the MCU (retained)
-      if (created.fk_mcu) await syncSensorsToMCU(created.fk_mcu);
+      if (created.fk_mcu) {
+        await syncSensorsToMCU(created.fk_mcu);
+        if (created.meshSensorId !== null) await syncMeshConfigToMCU(created.fk_mcu);
+      }
 
       return created;
     }),
@@ -371,6 +427,8 @@ export const sensorRouter = router({
         isActive: z.boolean().optional(),
         fk_mcu: z.string().optional(),
         fk_sensorType: z.string().optional(),
+        meshSensorId: z.number().int().min(1).max(255).optional(),
+        meshPin: z.number().int().min(0).max(48).optional(),
       })
     )
     .mutation(async ({ input, ctx }) => {
@@ -387,6 +445,8 @@ export const sensorRouter = router({
           isActive: true,
           unit: true,
           fk_sensorType: true,
+          meshSensorId: true,
+          meshPin: true,
         },
       });
 
@@ -394,7 +454,31 @@ export const sensorRouter = router({
       const fieldId = await resolveSensorField(prev?.fk_mcu);
       await assertCan(ctx.user.id, "sensor", fieldId, "canUpdate");
 
-      const updated = await prisma.sensor.update({ where: { id }, data });
+      const movingMcu =
+        data.fk_mcu !== undefined && data.fk_mcu !== prev?.fk_mcu;
+      const meshSensorId =
+        data.meshSensorId ??
+        (movingMcu && data.fk_mcu
+          ? await nextMeshSensorId(data.fk_mcu)
+          : undefined);
+
+      // Give a newly-meshed sensor a sensible pin when the caller did not send one.
+      const effectiveType = data.fk_sensorType ?? prev?.fk_sensorType ?? undefined;
+      const willHaveWireId = (data.meshSensorId ?? prev?.meshSensorId) != null;
+      const meshPin =
+        data.meshPin ??
+        (willHaveWireId && prev?.meshPin == null
+          ? await defaultMeshPin(effectiveType)
+          : undefined);
+
+      const updated = await prisma.sensor.update({
+        where: { id },
+        data: {
+          ...data,
+          ...(meshSensorId !== undefined ? { meshSensorId } : {}),
+          ...(meshPin !== undefined ? { meshPin } : {}),
+        },
+      });
 
       await audit({
         tableName: "Sensor",
@@ -419,6 +503,18 @@ export const sensorRouter = router({
       if (prev?.fk_mcu) mcus.add(prev.fk_mcu);
       if (updated.fk_mcu) mcus.add(updated.fk_mcu);
       await Promise.all([...mcus].map((m) => syncSensorsToMCU(m)));
+
+      // The node only needs a new CONFIG when its sensor wiring/IDs changed.
+      const meshChanged =
+        data.meshSensorId !== undefined ||
+        data.meshPin !== undefined ||
+        data.isActive !== undefined ||
+        movingMcu ||
+        (data.fk_sensorType !== undefined &&
+          data.fk_sensorType !== prev?.fk_sensorType);
+      if (meshChanged) {
+        await Promise.all([...mcus].map((m) => syncMeshConfigToMCU(m)));
+      }
 
       return updated;
     }),
@@ -453,6 +549,7 @@ export const sensorRouter = router({
       });
 
       if (prev?.fk_mcu) await syncSensorsToMCU(prev.fk_mcu);
+      if (prev?.fk_mcu) await syncMeshConfigToMCU(prev.fk_mcu);
     }),
   getLastReading: publicProc
     .input(z.object({ sensorId: z.string() }))

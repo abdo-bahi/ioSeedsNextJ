@@ -68,6 +68,8 @@ type SensorForm = {
   isActive: boolean;
   fk_mcu: string;
   fk_sensorType: string;
+  meshSensorId: string;
+  meshPin: string;
 };
 
 const emptyForm: SensorForm = {
@@ -84,6 +86,8 @@ const emptyForm: SensorForm = {
   isActive: true,
   fk_mcu: "",
   fk_sensorType: "",
+  meshSensorId: "",
+  meshPin: "32",
 };
 
 // ── MAC address format check ─────────────────────────────────────
@@ -264,6 +268,43 @@ function SensorModal({
             </div>
           </div>
 
+          {/* ESP-NOW wire slot + GPIO pin */}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex flex-col gap-1.5">
+              <Label className="text-[12px] text-muted-foreground">
+                {t("data.sensors.form.meshSensorId")}
+              </Label>
+              <Input
+                type="number"
+                min={1}
+                max={255}
+                placeholder={t("data.sensors.form.meshSensorIdPlaceholder")}
+                value={form.meshSensorId}
+                onChange={(e) => set("meshSensorId", e.target.value)}
+                className="border-border focus-visible:ring-primary"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                {t("data.sensors.form.meshSensorIdHint")}
+              </p>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label className="text-[12px] text-muted-foreground">
+                {t("data.sensors.form.meshPin")}
+              </Label>
+              <Input
+                type="number"
+                min={0}
+                max={48}
+                value={form.meshPin}
+                onChange={(e) => set("meshPin", e.target.value)}
+                className="border-border focus-visible:ring-primary"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                {t("data.sensors.form.meshPinHint")}
+              </p>
+            </div>
+          </div>
+
           {/* ── Calibration section ── */}
           <SensorCalibrationSection
             sensorId={sensorId}
@@ -428,6 +469,8 @@ export function SensorsTable({
       isActive: form.isActive,
       fk_mcu: form.fk_mcu || undefined,
       fk_sensorType: form.fk_sensorType || undefined,
+      meshSensorId: form.meshSensorId ? Number(form.meshSensorId) : undefined,
+      meshPin: form.meshPin ? Number(form.meshPin) : undefined,
     });
   }
 
@@ -448,6 +491,8 @@ export function SensorsTable({
       isActive: form.isActive,
       fk_mcu: form.fk_mcu || undefined,
       fk_sensorType: form.fk_sensorType || undefined,
+      meshSensorId: form.meshSensorId ? Number(form.meshSensorId) : undefined,
+      meshPin: form.meshPin ? Number(form.meshPin) : undefined,
     });
   }
 
@@ -706,6 +751,11 @@ export function SensorsTable({
             rowValueConversion: editSensor.rowValueConversion,
             fk_mcu: editSensor.fk_mcu ?? "",
             fk_sensorType: editSensor.sensorType ?? "",
+            meshSensorId:
+              editSensor.meshSensorId != null
+                ? String(editSensor.meshSensorId)
+                : "",
+            meshPin: editSensor.meshPin != null ? String(editSensor.meshPin) : "",
           }}
         />
       )}

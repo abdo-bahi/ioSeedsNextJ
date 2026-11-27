@@ -177,11 +177,14 @@ model IrrigationField {
   longitude      Float
   isActive       Boolean
   createdAt      DateTime     @default(now())
+  // Maximum duration of a field-wide pairing window (seconds). Capped at 1800.
+  pairingMaxSeconds Int       @default(1800)
   fk_FarmingUnit String
   FarmingUnit    FarmingUnit  @relation(fields: [fk_FarmingUnit], references: [id], onDelete: Cascade)
   // reverse relations
   members        RoleMember[]
   mcu            MCU[]
+  pairingWindows MeshPairingWindow[]
 
   @@unique([fk_FarmingUnit, name])
 }
@@ -197,6 +200,16 @@ model MCU {
   status                   MCUStatus
   lastSeenAt               DateTime?
   batteryPercent           Float?     // 0-100, from MCU reports
+
+  // ── ESP-NOW field network (one MCU = one radio node) ───────────────
+  // The field gateway is also an MCU: isGateway = true, no meshId.
+  isGateway             Boolean   @default(false)
+  maxHops               Int       @default(4) // gateway only, 1..8
+  meshId                Int?      // numeric ID flashed into the node; unique inside the field
+  configVersion         Int       @default(0) // settings the server wants the node to hold
+  reportedConfigVersion Int?      // version the node last acknowledged
+  reportIntervalSec     Int       @default(10)
+
   createdAt                DateTime  @default(now())
   updatedAt                DateTime  @updatedAt
 
@@ -210,13 +223,43 @@ model MCU {
 
 
   @@unique([fk_irrigationField, name])
+  @@unique([fk_irrigationField, meshId])
+}
+
+// Server-owned, field-wide pairing window. Any active MCU of the field that
+// sends PAIR_REQ while it is open may bind its MAC (gateway, sensor node or
+// actuator node all use the same flow).
+model MeshPairingWindow {
+  id           String    @id @default(cuid())
+  expiresAt    DateTime
+  allowReplace Boolean   @default(false) // allow rebinding an MCU that already has a MAC
+  pairedAt     DateTime?
+  pairedMac    String?
+  pairedMcuId  String?
+  createdById  String?
+  createdAt    DateTime  @default(now())
+
+  fk_irrigationField String
+  irrigationField    IrrigationField @relation(fields: [fk_irrigationField], references: [id], onDelete: Cascade)
+
+  @@index([fk_irrigationField, expiresAt])
 }
 
 model SensorType {
   name        String   @id
   description String?
+  // How a node reads a sensor of this type over ESP-NOW.
+  meshDriver  MeshSensorDriver @default(ANALOG)
   // reverse relations
   sensors     Sensor[]
+}
+
+// Hardware driver used by the mesh firmware. The server sends it in CONFIG,
+// so neither the gateway nor the worker hardcodes sensor-type names.
+enum MeshSensorDriver {
+  ANALOG        // analogRead(pin) -> rawValue
+  DHT_TEMP      // DHT temperature -> value (x100)
+  DHT_HUMIDITY  // DHT humidity    -> value (x100)
 }
 
 model ActuatorType {
@@ -250,6 +293,11 @@ model Sensor {
   fk_sensorType String?
   sensorType    SensorType? @relation(fields: [fk_sensorType], references: [name], onDelete: SetNull)
 
+  // ESP-NOW report slot: short ID used on the wire (1..255), unique per MCU.
+  // The node sends { sensorId, value/rawValue } and the server resolves the row.
+  meshSensorId Int?
+  meshPin      Int?
+
   // reverse relations
   environmentData EnvironmentData[]
   threshold Threshold[]
@@ -257,6 +305,7 @@ model Sensor {
 
 
   @@unique([fk_mcu, name])
+  @@unique([fk_mcu, meshSensorId])
 }
 
 model Actuator {
@@ -278,13 +327,18 @@ model Actuator {
   fk_actuatorType String?
   actuatorType    ActuatorType? @relation(fields: [fk_actuatorType], references: [name], onDelete: SetNull)
 
+  // ESP-NOW command slot: short wire ID (1..255) unique per MCU, and the
+  // GPIO pin the relay/MOSFET is wired to.
+  meshActuatorId Int?
+  meshPin        Int?
+
   // reverse relations
   actions   Actions[]
   schedules Schedule[]
   notifications Notification[]
 
-
   @@unique([fk_mcu, name])
+  @@unique([fk_mcu, meshActuatorId])
   threshold Threshold[]
 }
 
@@ -313,9 +367,15 @@ model Actions {
   sentAt          DateTime?
   ackedAt         DateTime?
   cmdStatus       CommandStatus?    // command tracking (dashboard → MCU)
+  // Mesh downlink: 16-bit id sent in COMMAND, echoed in the node's ACK.
+  // Retries reuse it so the node does not execute twice.
+  meshCmdId       Int?
+  meshAttempts    Int               @default(0)
   fk_actuator     String
   actuator        Actuator          @relation(fields: [fk_actuator], references: [id], onDelete: Cascade) // reverse relations
   environmentData EnvironmentData[]
+
+  @@index([meshCmdId])
 }
 
 // Lifecycle of a command sent from the dashboard to an MCU.

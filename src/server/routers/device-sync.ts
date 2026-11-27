@@ -4,6 +4,7 @@
 // its whole device list with the latest config on receipt.
 import { prisma } from "../../../prisma/lib/prisma";
 import { publishToMCU } from "@/lib/mqtt-publish";
+import { meshCfg, meshTopic } from "@/lib/mesh-config";
 
 type MCUContext = {
   farmId:  string;
@@ -114,4 +115,52 @@ export async function syncSensorsToMCU(mcuId: string) {
   );
 
   console.log(`📤 Synced ${sensors.length} sensors to MCU ${mcuId}`);
+}
+
+// ── ESP-NOW mesh CONFIG ─────────────────────────────────────────────
+// A sensor change (new row, new pin/type, deactivation) means the node must
+// re-read its hardware. Bump the MCU config version and push the new CONFIG.
+export async function syncMeshConfigToMCU(mcuId: string) {
+  const mcu = await prisma.mCU.findUnique({
+    where: { id: mcuId },
+    include: { irrigationField: { include: { FarmingUnit: true } } },
+  });
+  if (!mcu || mcu.meshId === null) return;
+
+  const updated = await prisma.mCU.update({
+    where: { id: mcu.id },
+    data: { configVersion: { increment: 1 } },
+  });
+
+  const sensors = await prisma.sensor.findMany({
+    where: { fk_mcu: mcu.id, isActive: true, meshSensorId: { not: null } },
+    orderBy: { meshSensorId: "asc" },
+    select: {
+      id: true,
+      meshSensorId: true,
+      meshPin: true,
+      sensorType: { select: { meshDriver: true } },
+    },
+  });
+
+  const actuators = await prisma.actuator.findMany({
+    where: { fk_mcu: mcu.id, isActive: true, meshActuatorId: { not: null } },
+    orderBy: { meshActuatorId: "asc" },
+    select: {
+      id: true,
+      meshActuatorId: true,
+      meshPin: true,
+    },
+  });
+
+  await publishToMCU(
+    meshTopic(mcu.irrigationField.FarmingUnit!.id, mcu.fk_irrigationField),
+    {
+      cmd: "config",
+      id: updated.meshId,
+      cfg: meshCfg(updated, sensors, actuators),
+    }
+  );
+
+  console.log(`📤 Synced mesh CONFIG v${updated.configVersion} to MCU ${mcuId}`);
 }

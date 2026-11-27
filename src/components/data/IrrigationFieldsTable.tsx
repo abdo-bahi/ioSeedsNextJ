@@ -64,6 +64,7 @@ type FieldForm = {
   surface:      string
   latitude:  string
   longitude: string
+  pairingMaxSeconds: string
 }
 
 const emptyForm: FieldForm = {
@@ -72,6 +73,7 @@ const emptyForm: FieldForm = {
   surface:      "",
   latitude:  "",
   longitude: "",
+  pairingMaxSeconds: "1800",
 }
 
 function FieldModal({
@@ -158,6 +160,23 @@ function FieldModal({
               />
             </div>
           </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label className="text-[12px] text-muted-foreground">
+              {t("data.fields.form.pairingMaxSeconds")}
+            </Label>
+            <Input
+              type="number"
+              min={60}
+              max={1800}
+              value={form.pairingMaxSeconds}
+              onChange={e => set("pairingMaxSeconds", e.target.value)}
+              className="border-border focus-visible:ring-primary"
+            />
+            <p className="text-[11px] text-muted-foreground">
+              {t("data.fields.form.pairingMaxSecondsHint")}
+            </p>
+          </div>
         </div>
 
         <DialogFooter className="gap-2">
@@ -221,6 +240,7 @@ export function IrrigationFieldsTable({ farmId }: { farmId: string }) {
       surface:      form.surface ? parseFloat(form.surface) : undefined,
       latitude:  parseFloat(form.latitude),
       longitude: parseFloat(form.longitude),
+      pairingMaxSeconds: parseInt(form.pairingMaxSeconds, 10) || 1800,
     })
   }
 
@@ -233,6 +253,7 @@ export function IrrigationFieldsTable({ farmId }: { farmId: string }) {
       surface:      form.surface ? parseFloat(form.surface) : undefined,
       latitude:  parseFloat(form.latitude),
       longitude: parseFloat(form.longitude),
+      pairingMaxSeconds: parseInt(form.pairingMaxSeconds, 10) || 1800,
     })
   }
 
@@ -394,6 +415,7 @@ export function IrrigationFieldsTable({ farmId }: { farmId: string }) {
             surface:      editField.surface      ? String(editField.surface) : "",
             latitude:  String(editField.latitude),
             longitude: String(editField.longitude),
+            pairingMaxSeconds: String(editField.pairingMaxSeconds ?? 1800),
           }}
         />
       )}

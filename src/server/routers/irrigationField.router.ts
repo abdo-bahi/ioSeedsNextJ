@@ -20,6 +20,7 @@ export const irrigationFieldRouter = router({
         latitude:  true,
         longitude: true,
         isActive:  true,
+        pairingMaxSeconds: true,
         fk_FarmingUnit:  true,
         mcu: {                              
           select: {
@@ -61,6 +62,7 @@ export const irrigationFieldRouter = router({
         latitude:    f.latitude,
         longitude:   f.longitude,
         isActive:    f.isActive,
+        pairingMaxSeconds: f.pairingMaxSeconds,
         fk_FarmingUnit:  f.fk_FarmingUnit,
         mcuCount,
         avgMoisture,
@@ -75,6 +77,7 @@ export const irrigationFieldRouter = router({
       surface:   z.number().min(1).optional(),   // ← fixed — string
       latitude:  z.number(),
       longitude: z.number(),
+      pairingMaxSeconds: z.number().int().min(60).max(1800).optional(),
     }))
     .mutation(async ({ input, ctx }) => {
       // A new field doesn't exist yet — permission is checked against the
@@ -89,6 +92,9 @@ export const irrigationFieldRouter = router({
           latitude:       input.latitude,
           longitude:      input.longitude,
           isActive:       true,
+          ...(input.pairingMaxSeconds !== undefined
+            ? { pairingMaxSeconds: input.pairingMaxSeconds }
+            : {}),
           fk_FarmingUnit: input.farmId,
         }
       })
@@ -120,6 +126,7 @@ export const irrigationFieldRouter = router({
       latitude:  z.number().optional(),
       longitude: z.number().optional(),
       isActive:  z.boolean().optional(),
+      pairingMaxSeconds: z.number().int().min(60).max(1800).optional(),
     }))
     .mutation(async ({ input, ctx }) => {
       const { id, ...data } = input

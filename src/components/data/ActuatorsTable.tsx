@@ -75,6 +75,8 @@ type ActuatorForm = {
   isActive:        boolean
   fk_mcu:          string
   fk_actuatorType: string
+  meshActuatorId:  string
+  meshPin:         string
 }
 
 const emptyForm: ActuatorForm = {
@@ -87,6 +89,8 @@ const emptyForm: ActuatorForm = {
   isActive:        true,
   fk_mcu:          "",
   fk_actuatorType: "",
+  meshActuatorId:  "",
+  meshPin:         "25",
 }
 
 // ── MAC address format check ─────────────────────────────────────
@@ -237,6 +241,43 @@ function ActuatorModal({
             </div>
           </div>
 
+          {/* ESP-NOW wire slot + GPIO pin */}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex flex-col gap-1.5">
+              <Label className="text-[12px] text-muted-foreground">
+                {t("data.actuators.form.meshActuatorId")}
+              </Label>
+              <Input
+                type="number"
+                min={1}
+                max={255}
+                placeholder={t("data.actuators.form.meshActuatorIdPlaceholder")}
+                value={form.meshActuatorId}
+                onChange={e => set("meshActuatorId", e.target.value)}
+                className="border-border focus-visible:ring-primary"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                {t("data.actuators.form.meshActuatorIdHint")}
+              </p>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label className="text-[12px] text-muted-foreground">
+                {t("data.actuators.form.meshPin")}
+              </Label>
+              <Input
+                type="number"
+                min={0}
+                max={48}
+                value={form.meshPin}
+                onChange={e => set("meshPin", e.target.value)}
+                className="border-border focus-visible:ring-primary"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                {t("data.actuators.form.meshPinHint")}
+              </p>
+            </div>
+          </div>
+
           {/* GPS */}
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
@@ -377,6 +418,8 @@ export function ActuatorsTable({
       isActive:        form.isActive,
       fk_mcu:          form.fk_mcu || undefined,
       fk_actuatorType: form.fk_actuatorType || undefined,
+      meshActuatorId:  form.meshActuatorId ? Number(form.meshActuatorId) : undefined,
+      meshPin:         form.meshPin ? Number(form.meshPin) : undefined,
     })
   }
 
@@ -393,6 +436,8 @@ export function ActuatorsTable({
       isActive:        form.isActive,
       fk_mcu:          form.fk_mcu || undefined,
       fk_actuatorType: form.fk_actuatorType || undefined,
+      meshActuatorId:  form.meshActuatorId ? Number(form.meshActuatorId) : undefined,
+      meshPin:         form.meshPin ? Number(form.meshPin) : undefined,
     })
   }
 
@@ -618,6 +663,8 @@ export function ActuatorsTable({
             isActive:        editActuator.isActive,
             fk_mcu:          editActuator.fk_mcu ?? "",
             fk_actuatorType: editActuator.actuatorType ?? "",
+            meshActuatorId:  editActuator.meshActuatorId != null ? String(editActuator.meshActuatorId) : "",
+            meshPin:         editActuator.meshPin != null ? String(editActuator.meshPin) : "",
           }}
         />
       )}
