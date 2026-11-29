@@ -563,8 +563,8 @@ export function ThresholdsTable({
           initial={{
             name:           editThreshold.name ?? "",
             priority:       String(editThreshold.priority),
-            fk_sensor:      editThreshold.fk_sensor,
-            fk_actuator:    editThreshold.fk_actuator,
+            fk_sensor:      editThreshold.fk_sensor ?? "",
+            fk_actuator:    editThreshold.fk_actuator ?? "",
             minValue:       editThreshold.minValue?.toString() ?? "",
             maxValue:       editThreshold.maxValue?.toString() ?? "",
             minValueAction: editThreshold.minValueAction == null ? "" : editThreshold.minValueAction ? "true" : "false",

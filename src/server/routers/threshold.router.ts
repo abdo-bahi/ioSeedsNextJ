@@ -63,12 +63,16 @@ export const thresholdRouter = router({
       name:           z.string().optional(),
       priority:       z.number().min(1).default(1),
       isActive:       z.boolean().default(true),
-      fk_sensor:      z.string(),
+      fk_sensor:      z.string().optional(),
       fk_actuator:    z.string(),
-      minValue:       z.number().optional(),
-      maxValue:       z.number().optional(),
-      minValueAction: z.boolean().optional(),
-      maxValueAction: z.boolean().optional(),
+      sensorIds:      z.array(z.string()).optional(),
+      aggregation:    z.string().optional(),
+      divisor:        z.number().optional(),
+      actions:        z.any().optional(),
+      minValue:       z.number().nullable().optional(),
+      maxValue:       z.number().nullable().optional(),
+      minValueAction: z.boolean().nullable().optional(),
+      maxValueAction: z.boolean().nullable().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
       await assertCan(ctx.user.id, "thresholds", await resolveFieldByActuator(input.fk_actuator), "canCreate")
@@ -112,6 +116,10 @@ export const thresholdRouter = router({
       isActive:       z.boolean().optional(),
       fk_sensor:      z.string().optional(),
       fk_actuator:    z.string().optional(),
+      sensorIds:      z.array(z.string()).optional(),
+      aggregation:    z.string().optional(),
+      divisor:        z.number().optional(),
+      actions:        z.any().optional(),
       minValue:       z.number().nullable().optional(),
       maxValue:       z.number().nullable().optional(),
       minValueAction: z.boolean().nullable().optional(),
@@ -162,7 +170,7 @@ export const thresholdRouter = router({
         fk_user: ctx.user.id,
       })
 
-      if (threshold.actuator.fk_mcu) {
+      if (threshold.actuator && threshold.actuator.fk_mcu) {
         await syncThresholdsToMCU(threshold.actuator.fk_mcu)
       }
 
@@ -197,7 +205,7 @@ export const thresholdRouter = router({
         fk_user: ctx.user.id,
       })
 
-      if (threshold?.actuator.fk_mcu) {
+      if (threshold?.actuator && threshold.actuator.fk_mcu) {
         await syncThresholdsToMCU(threshold.actuator.fk_mcu)
       }
 
@@ -230,7 +238,7 @@ export const thresholdRouter = router({
         fk_user: ctx.user.id,
       })
 
-      if (threshold.actuator.fk_mcu) {
+      if (threshold.actuator && threshold.actuator.fk_mcu) {
         await syncThresholdsToMCU(threshold.actuator.fk_mcu)
       }
 

@@ -503,21 +503,29 @@ model Threshold {
   isActive Boolean @default(true)
   createdAt DateTime @default(now())
 
-  // Sensor being monitored
-  fk_sensor  String
-  sensor     Sensor @relation(fields:[fk_sensor], references:[id], onDelete:Cascade)
+  // Sensors being monitored. Empty falls back to fk_sensor.
+  sensorIds String[] @default([])
+  aggregation String @default("NONE") // NONE | AVG | MIN | MAX | SUM
+  divisor Float @default(1)
 
-  // Actuator being controlled
-  fk_actuator String
-  actuator    Actuator @relation(fields:[fk_actuator], references:[id], onDelete:Cascade)
+  // Sensor being monitored (legacy single-sensor)
+  fk_sensor  String?
+  sensor     Sensor? @relation(fields:[fk_sensor], references:[id], onDelete:Cascade)
+
+  // Actuator being controlled (legacy single-actuator)
+  fk_actuator String?
+  actuator    Actuator? @relation(fields:[fk_actuator], references:[id], onDelete:Cascade)
 
   // Conditions
-  minValue       Float?              // trigger if sensorValue < minValue
-  maxValue       Float?              // trigger if sensorValue > maxValue
+  minValue       Float?              // trigger if value < minValue
+  maxValue       Float?              // trigger if value > maxValue
 
   // Actions
   minValueAction Boolean?    // what to do when below min
   maxValueAction Boolean?    // what to do when above max
+
+  // Extra actuator actions: [{ "actuatorId": "...", "state": true|false }]
+  actions        Json?
 }
 
 model NotificationPreference {
