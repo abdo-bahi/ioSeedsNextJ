@@ -120,6 +120,81 @@ export async function syncSensorsToMCU(mcuId: string) {
 // ── ESP-NOW mesh CONFIG ─────────────────────────────────────────────
 // A sensor change (new row, new pin/type, deactivation) means the node must
 // re-read its hardware. Bump the MCU config version and push the new CONFIG.
+// ── ESP-NOW mesh thresholds ──────────────────────────────────────
+// Thresholds are evaluated on the gateway (it sees every REPORT frame), so we
+// push the whole field's threshold set to it as a downlink. DB ids are translated
+// to the short wire ids the radio uses.
+export async function syncThresholdsToGateway(fieldId: string) {
+  const gateway = await prisma.mCU.findFirst({
+    where: { fk_irrigationField: fieldId, isGateway: true, isActive: true },
+    include: { irrigationField: { include: { FarmingUnit: true } } },
+  });
+
+  const thresholds = await prisma.threshold.findMany({
+    where: { isActive: true, actuator: { mcu: { fk_irrigationField: fieldId } } },
+    include: { actuator: { include: { mcu: true } } },
+  });
+
+  // Translate each threshold into wire ids.
+  const payload = [];
+  for (const t of thresholds) {
+    const sensorIds =
+      t.sensorIds && t.sensorIds.length ? t.sensorIds : (t.fk_sensor ? [t.fk_sensor] : []);
+    const sensors = [];
+    for (const sid of sensorIds) {
+      const s = await prisma.sensor.findUnique({
+        where: { id: sid },
+        select: { meshSensorId: true, mcu: { select: { meshId: true } } },
+      });
+      if (s?.mcu?.meshId != null && s.meshSensorId != null) {
+        sensors.push({ nodeId: s.mcu.meshId, sensorId: s.meshSensorId });
+      }
+    }
+    if (!sensors.length) continue;
+
+    const actions = (t.actions && Array.isArray(t.actions)
+      ? (t.actions as { actuatorId?: string; state?: boolean }[])
+      : (t.fk_actuator && t.minValueAction !== null
+          ? [{ actuatorId: t.fk_actuator, state: t.minValueAction }]
+          : []));
+
+    const acts = [];
+    for (const a of actions) {
+      if (!a.actuatorId) continue;
+      const act = await prisma.actuator.findUnique({
+        where: { id: a.actuatorId },
+        select: { meshActuatorId: true, mcu: { select: { meshId: true } } },
+      });
+      if (act?.mcu?.meshId != null && act.meshActuatorId != null) {
+        acts.push({ nodeId: act.mcu.meshId, actuatorId: act.meshActuatorId, state: a.state ?? false });
+      }
+    }
+
+    payload.push({
+      sensors,
+      aggregation: t.aggregation ?? "NONE",
+      divisor: t.divisor ?? 1,
+      minValue: t.minValue,
+      maxValue: t.maxValue,
+      minValueAction: t.minValueAction ?? false,
+      maxValueAction: t.maxValueAction ?? false,
+      actuators: acts,
+    });
+  }
+
+  if (gateway) {
+    const farmId = gateway.irrigationField.FarmingUnit!.id;
+    await publishToMCU(`irrigation/${farmId}/${fieldId}/mesh/down`, {
+      cmd: "thresholds",
+      thresholds: payload,
+    });
+  }
+
+  // Direct (non-mesh) nodes still receive thresholds on their own topic.
+  // (handled by existing syncThresholdsToMCU per actuator's MCU)
+  console.log(`📤 Synced ${payload.length} thresholds to field ${fieldId} gateway`);
+}
+
 export async function syncMeshConfigToMCU(mcuId: string) {
   const mcu = await prisma.mCU.findUnique({
     where: { id: mcuId },

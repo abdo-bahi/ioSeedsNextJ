@@ -488,111 +488,12 @@ async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
 
   console.log(`✅ Reading saved: ${sensor.name} = ${value}${unit} (raw ${rawValue})`);
 
-  // ── Multi-sensor thresholds ─────────────────────────────────────
-  // A threshold may reference several sensors (sensorIds) with an aggregation
-  // (AVG/MIN/MAX/SUM/NONE) and a divisor. It fires when the resulting value
-  // crosses minValue/maxValue, then drives one or more actuators.
-  const candidateThresholds = await prisma.threshold.findMany({
-    where: { isActive: true },
-  });
-  // Only thresholds that involve this sensor (single or multi).
-  const relevant = candidateThresholds.filter((t) => {
-    const ids = t.sensorIds && t.sensorIds.length ? t.sensorIds : (t.fk_sensor ? [t.fk_sensor] : []);
-    return ids.includes(sensor.id);
-  });
-
-  for (const t of relevant) {
-    const ids = t.sensorIds && t.sensorIds.length ? t.sensorIds : (t.fk_sensor ? [t.fk_sensor] : []);
-    // Latest value of each participating sensor.
-    const values: number[] = [];
-    for (const sid of ids) {
-      const s = await prisma.sensor.findUnique({ where: { id: sid }, select: { name: true } });
-      const last = await prisma.environmentData.findFirst({
-        where: { fk_sensor: sid },
-        orderBy: { createdAt: "desc" },
-        select: { value: true },
-      });
-      if (last && Number.isFinite(last.value)) values.push(last.value);
-    }
-    if (!values.length) continue;
-
-    let agg = values[0];
-    if (t.aggregation === "AVG") agg = values.reduce((a, b) => a + b, 0) / values.length;
-    else if (t.aggregation === "MIN") agg = Math.min(...values);
-    else if (t.aggregation === "MAX") agg = Math.max(...values);
-    else if (t.aggregation === "SUM") agg = values.reduce((a, b) => a + b, 0);
-    // NONE keeps the first (single sensor) value.
-    const divisor = t.divisor && t.divisor !== 0 ? t.divisor : 1;
-    const result = agg / divisor;
-
-    const below = t.minValue !== null && result < t.minValue;
-    const above = t.maxValue !== null && result > t.maxValue;
-    if (!below && !above) continue;
-
-    const state = below ? t.minValueAction : t.maxValueAction;
-    const label = below ? "MIN_THRESHOLD" : "MAX_THRESHOLD";
-    const bound = below ? t.minValue : t.maxValue;
-
-    await notify(
-      {
-        type: label,
-        title: below ? "⚠️ Seuil min atteint" : "⚠️ Seuil max atteint",
-        message: `${t.name ?? "seuil"} = ${result.toFixed(2)} (seuil: ${bound})`,
-        fk_sensor: sensor.id,
-        fk_actuator: t.fk_actuator ?? undefined,
-        fieldId: mcu.fk_irrigationField,
-      },
-      (d) => broadcast("notification", d)
-    );
-
-    // Drive actuators.
-    const targets: { actuatorId: string; state: boolean }[] = [];
-    if (t.actions && Array.isArray(t.actions)) {
-      for (const a of t.actions as { actuatorId?: string; state?: boolean }[]) {
-        if (a.actuatorId && a.state !== undefined) targets.push({ actuatorId: a.actuatorId, state: a.state });
-      }
-    } else if (t.fk_actuator && state !== null && state !== undefined) {
-      targets.push({ actuatorId: t.fk_actuator, state: state as boolean });
-    }
-
-    for (const tgt of targets) {
-      const act = await prisma.actuator.findUnique({
-        where: { id: tgt.actuatorId },
-        select: { fk_mcu: true, targetState: true },
-      });
-      if (!act?.fk_mcu) continue;
-      const actMcu = await prisma.mCU.findUnique({
-        where: { id: act.fk_mcu },
-        select: { id: true, meshId: true, fk_irrigationField: true, irrigationField: { select: { FarmingUnit: { select: { id: true } } } } },
-      });
-      if (!actMcu) continue;
-      const farmId = actMcu.irrigationField?.FarmingUnit?.id;
-      if (!farmId) continue;
-
-      // Update desired state.
-      await prisma.actuator.update({
-        where: { id: tgt.actuatorId },
-        data: { targetState: tgt.state, toggleStartedAt: tgt.state ? new Date() : null },
-      });
-
-      if (actMcu.meshId !== null) {
-        const actuatorRow = await prisma.actuator.findUnique({ where: { id: tgt.actuatorId }, select: { meshActuatorId: true } });
-        publishMeshDown(farmId, actMcu.fk_irrigationField, {
-          cmd: "command",
-          id: actMcu.meshId,
-          actuatorId: actuatorRow?.meshActuatorId ?? 0,
-          cmdId: Date.now() % 65536,
-          action: tgt.state ? 1 : 0,
-        });
-      } else {
-        const topic = `irrigation/${farmId}/${actMcu.fk_irrigationField}/${actMcu.id}/actuator/${tgt.actuatorId}/cmd`;
-        client.publish(topic, JSON.stringify({ targetState: tgt.state }), { qos: 1, retain: true });
-      }
-    }
-  }
+  // Thresholds are evaluated on the gateway (see cmd:"thresholds" downlink),
+  // not here — the worker only records readings and tracks command ACKs.
 }
 
 // ── 2. Actuator state handler ──────────────────────────────────────
+  // A threshold may reference several sensors (sensorIds) with an aggregation
 async function handleActuatorState(mcu: MCU, actuatorId: string, data: MQTTData) {
   console.log(`⚡ Actuator ${actuatorId}: state=${data.state}`);
 

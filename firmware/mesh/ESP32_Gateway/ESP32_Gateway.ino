@@ -47,7 +47,38 @@ uint8_t  maxHops      = 4;
 bool     pairingOpen  = false;
 uint32_t pairingUntil = 0;
 
-uint32_t nextMqttTry = 0, lastDiag = 0;
+// ── Thresholds pushed by the server (evaluated on the gateway) ──
+#define MAX_THR 8
+#define MAX_THR_SENSORS 5
+#define MAX_THR_ACTUATORS 4
+struct ThrSensor { uint16_t nodeId; uint8_t sensorId; };
+struct ThrActuator { uint16_t nodeId; uint8_t actuatorId; uint8_t state; };
+struct Thr {
+  bool used;
+  uint8_t agg;          // 0 NONE 1 AVG 2 MIN 3 MAX 4 SUM
+  float divisor;
+  float minV, maxV;
+  bool hasMin, hasMax;
+  bool minAction, maxAction;
+  uint8_t nSens;
+  ThrSensor sens[MAX_THR_SENSORS];
+  uint8_t nAct;
+  ThrActuator acts[MAX_THR_ACTUATORS];
+};
+static Thr thrList[MAX_THR];
+static uint8_t thrCount = 0;
+
+// Latest reported value per (node, sensor) for threshold evaluation.
+struct Val { uint16_t nodeId; uint8_t sensorId; float value; uint32_t at; bool valid; };
+static Val valCache[32];
+static uint8_t valCount = 0;
+
+static Val *valSlot(uint16_t nodeId, uint8_t sensorId) {
+  for (uint8_t i = 0; i < valCount; i++)
+    if (valCache[i].nodeId == nodeId && valCache[i].sensorId == sensorId) return &valCache[i];
+  if (valCount < 32) { valCache[valCount].nodeId = nodeId; valCache[valCount].sensorId = sensorId; valCache[valCount].valid = false; return &valCache[valCount++]; }
+  return nullptr;
+}
 
 // ── Small helpers ─────────────────────────────────────────────────
 void macToStr(const uint8_t *m, char *out) {               // out needs 18 bytes
@@ -123,6 +154,44 @@ void onMeshMessage(const Mesh::Message &m) {
         e["sensorId"] = it.id;
         if (it.flags & Mesh::RF_VALUE) e["value"]    = it.value / 100.0f;
         if (it.flags & Mesh::RF_RAW)   e["rawValue"] = it.raw;
+      }
+      // Evaluate thresholds locally on the gateway.
+      for (uint8_t i = 0; i < (p->count > Mesh::MAX_SENSORS ? Mesh::MAX_SENSORS : p->count); i++) {
+        if (!(p->items[i].flags & Mesh::RF_VALUE)) continue;
+        Val *v = valSlot(m.h.src, p->items[i].id);
+        if (v) { v->value = p->items[i].value / 100.0f; v->at = millis(); v->valid = true; }
+      }
+      for (uint8_t ti = 0; ti < thrCount; ti++) {
+        Thr &th = thrList[ti];
+        if (!th.used || th.nSens == 0) continue;
+        float vals[MAX_THR_SENSORS];
+        uint8_t nv = 0;
+        bool ok = true;
+        for (uint8_t si = 0; si < th.nSens; si++) {
+          Val *v = valSlot(th.sens[si].nodeId, th.sens[si].sensorId);
+          if (!v || !v->valid) { ok = false; break; }
+          vals[nv++] = v->value;
+        }
+        if (!ok) continue;
+        float agg = vals[0];
+        if (th.agg == 1) { float s = 0; for (uint8_t i = 0; i < nv; i++) s += vals[i]; agg = s / nv; }
+        else if (th.agg == 2) { agg = vals[0]; for (uint8_t i = 1; i < nv; i++) if (vals[i] < agg) agg = vals[i]; }
+        else if (th.agg == 3) { agg = vals[0]; for (uint8_t i = 1; i < nv; i++) if (vals[i] > agg) agg = vals[i]; }
+        else if (th.agg == 4) { float s = 0; for (uint8_t i = 0; i < nv; i++) s += vals[i]; agg = s; }
+        float res = agg / th.divisor;
+        bool below = th.hasMin && res < th.minV;
+        bool above = th.hasMax && res > th.maxV;
+        if (!below && !above) continue;
+        bool state = below ? th.minAction : th.maxAction;
+        for (uint8_t ai = 0; ai < th.nAct; ai++) {
+          Mesh::CommandPayload cp;
+          cp.cmdId = (uint16_t)(millis() & 0xFFFF);
+          cp.actuatorId = th.acts[ai].actuatorId;
+          cp.action = state ? 1 : 0;
+          if (th.acts[ai].nodeId == Mesh::GATEWAY_ID) continue;
+          Mesh::sendMessage(Mesh::MSG_COMMAND, th.acts[ai].nodeId, &cp, sizeof(cp));
+          Serial.printf("[THR] triggered: node %u actuator %u -> %s\\n", th.acts[ai].nodeId, th.acts[ai].actuatorId, state ? "ON" : "OFF");
+        }
       }
       break;
     }
@@ -216,9 +285,45 @@ void onMqtt(char *topic, byte *payload, unsigned int length) {
     Mesh::sendMessage(Mesh::MSG_COMMAND, id, &p, sizeof(p));
     Serial.printf("[DOWN] command %u (action %u) -> node %u\n", p.cmdId, p.action, id);
 
+  } else if (!strcmp(cmd, "thresholds")) {
+    thrCount = 0;
+    for (JsonVariant v : doc["thresholds"].as<JsonArray>()) {
+      if (thrCount >= MAX_THR) break;
+      JsonObject t = v.as<JsonObject>();
+      Thr &th = thrList[thrCount++];
+      memset(&th, 0, sizeof(th));
+      th.used = true;
+      th.divisor = t["divisor"] | 1.0f;
+      if (th.divisor == 0) th.divisor = 1;
+      const char *agg = t["aggregation"] | "NONE";
+      if (!strcmp(agg, "AVG")) th.agg = 1;
+      else if (!strcmp(agg, "MIN")) th.agg = 2;
+      else if (!strcmp(agg, "MAX")) th.agg = 3;
+      else if (!strcmp(agg, "SUM")) th.agg = 4;
+      else th.agg = 0;
+      if (t.containsKey("minValue")) { th.hasMin = true; th.minV = t["minValue"]; }
+      if (t.containsKey("maxValue")) { th.hasMax = true; th.maxV = t["maxValue"]; }
+      th.minAction = t["minValueAction"] | false;
+      th.maxAction = t["maxValueAction"] | false;
+      for (JsonVariant sv : t["sensors"].as<JsonArray>()) {
+        if (th.nSens >= MAX_THR_SENSORS) break;
+        JsonObject s = sv.as<JsonObject>();
+        th.sens[th.nSens].nodeId = s["nodeId"] | 0;
+        th.sens[th.nSens].sensorId = s["sensorId"] | 0;
+        th.nSens++;
+      }
+      for (JsonVariant av : t["actuators"].as<JsonArray>()) {
+        if (th.nAct >= MAX_THR_ACTUATORS) break;
+        JsonObject a = av.as<JsonObject>();
+        th.acts[th.nAct].nodeId = a["nodeId"] | 0;
+        th.acts[th.nAct].actuatorId = a["actuatorId"] | 0;
+        th.acts[th.nAct].state = a["state"] | 0;
+        th.nAct++;
+      }
+    }
+    Serial.printf("[DOWN] thresholds: %u loaded\n", thrCount);
+
   } else {
-    Serial.println("[DOWN] unknown cmd");
-  }
 }
 
 // ── Connections (never block: the mesh must keep running) ─────────

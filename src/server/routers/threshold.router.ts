@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { protectedProc, router } from "../trpc"
 import { prisma } from "../../../prisma/lib/prisma"
+import { syncThresholdsToGateway } from "./device-sync"
 import { audit } from "../../lib/audit"
 import { assertCan } from "@/lib/permissions"
 
@@ -101,7 +102,8 @@ export const thresholdRouter = router({
         select: { fk_mcu: true }
       })
       if (actuator?.fk_mcu) {
-        await syncThresholdsToMCU(actuator.fk_mcu)
+        const fid = await resolveFieldByActuator(input.fk_actuator);
+        if (fid) await syncThresholdsToGateway(fid);
       }
 
       return threshold
@@ -171,7 +173,8 @@ export const thresholdRouter = router({
       })
 
       if (threshold.actuator && threshold.actuator.fk_mcu) {
-        await syncThresholdsToMCU(threshold.actuator.fk_mcu)
+        const f = await resolveFieldByActuator(threshold.fk_actuator);
+        if (f) await syncThresholdsToGateway(f);
       }
 
       return threshold
@@ -239,7 +242,8 @@ export const thresholdRouter = router({
       })
 
       if (threshold.actuator && threshold.actuator.fk_mcu) {
-        await syncThresholdsToMCU(threshold.actuator.fk_mcu)
+        const f = await resolveFieldByActuator(threshold.fk_actuator);
+        if (f) await syncThresholdsToGateway(f);
       }
 
       return threshold
