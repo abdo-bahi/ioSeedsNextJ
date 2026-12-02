@@ -277,8 +277,8 @@ data:
       revealTitle: "Nouvelle clé API — {{name}}"
       revealWarning: "⚠️ Copiez cette clé maintenant. Elle ne sera plus jamais affichée après fermeture."
       rawLabel:    "Clé API (raw)"
-      sketchHint:  "Utilisation dans le firmware ESP32"
-      sketchLine:  "const char* API_KEY = {{key}};"
+      sketchHint:  "Clé propre à ce boîtier (firmware ESP32)"
+      sketchLine:  "const char* DEVICE_API_KEY = {{key}};  // nœud ; API_KEY pour la passerelle"
       maskedKey:   "••••••••••••••••"
       doneClose:   "J'ai copié la clé — Fermer"
   sensors:

@@ -5,6 +5,7 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <Preferences.h>
+#include <mbedtls/md.h>
 
 namespace Mesh {
 
@@ -35,6 +36,11 @@ static uint32_t nextHop = 0, lastHeard = 0, lastBeaconRx = 0, lastBeaconTx = 0, 
 static uint8_t  netMaxHops = 4, hopsToGw = 255;
 static bool     netPairing = false, beaconPairing = false;
 static uint32_t counter = 0, counterLimit = 0;
+
+// Per-device authentication: HMAC key = SHA256(the board's own API key). The server
+// stores the same SHA256, so it can verify the tag without ever seeing the raw key.
+static uint8_t devKey[32] = {0};
+static bool    devKeySet = false;
 
 // Received frames: ESP-NOW callback (producer) -> Mesh::loop() (consumer)
 struct RxItem { uint8_t len; Message m; };
@@ -107,6 +113,57 @@ static void transmit(const Message &m) {
   esp_now_send(BCAST, (const uint8_t *)&m, sizeof(Header) + m.h.len);
 }
 
+// ── Authentication tag ────────────────────────────────────────────
+void setDeviceKey(const char *hexKey) {
+  devKeySet = false;
+  memset(devKey, 0, sizeof(devKey));
+  if (!hexKey) return;
+  size_t n = strlen(hexKey);
+  if (n < 16 || n > 128) {
+    Serial.println("[MESH] device key ignored (bad length)");
+    return;
+  }
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!info || mbedtls_md(info, (const unsigned char *)hexKey, n, devKey) != 0) {
+    Serial.println("[MESH] device key hashing failed");
+    return;
+  }
+  devKeySet = true;
+  Serial.println("[MESH] device key loaded");
+}
+
+bool deviceKeySet() { return devKeySet; }
+
+void authPrefix(const Message &m, uint8_t out[11]) {
+  out[0]  = m.h.version;
+  out[1]  = m.h.type;
+  out[2]  = (uint8_t)(m.h.src & 0xFF);
+  out[3]  = (uint8_t)(m.h.src >> 8);
+  out[4]  = (uint8_t)(m.h.dst & 0xFF);
+  out[5]  = (uint8_t)(m.h.dst >> 8);
+  out[6]  = (uint8_t)(m.h.counter & 0xFF);
+  out[7]  = (uint8_t)((m.h.counter >> 8) & 0xFF);
+  out[8]  = (uint8_t)((m.h.counter >> 16) & 0xFF);
+  out[9]  = (uint8_t)((m.h.counter >> 24) & 0xFF);
+  out[10] = m.h.len;
+}
+
+// HMAC-SHA256 over (authPrefix || payload), keep the first 8 bytes.
+// ttl/hops/flags are deliberately NOT covered: repeaters change ttl/hops in flight.
+static void computeAuth(Message &m) {
+  uint8_t in[11 + MAX_PAYLOAD];
+  authPrefix(m, in);
+  if (m.h.len) memcpy(in + 11, m.payload, m.h.len);
+
+  uint8_t digest[32];
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!info || mbedtls_md_hmac(info, devKey, sizeof(devKey), in, 11 + m.h.len, digest) != 0) {
+    memset(m.h.auth, 0, sizeof(m.h.auth));
+    return;
+  }
+  memcpy(m.h.auth, digest, sizeof(m.h.auth));
+}
+
 // Build a NEW message from this node and queue it.
 // useCounter=false is only for probes: they are never repeated, so they need no unique ID.
 static bool queueNew(uint8_t type, uint16_t dst, const void *payload, uint8_t len, bool useCounter) {
@@ -121,6 +178,7 @@ static bool queueNew(uint8_t type, uint16_t dst, const void *payload, uint8_t le
   m.h.ttl     = netMaxHops;
   m.h.len     = len;
   if (len) memcpy(m.payload, payload, len);
+  computeAuth(m);                                          // seal before it can be repeated
   if (useCounter) markSeen(myId, m.h.counter);             // so my own echo is ignored
   return schedule(m, 0);
 }
@@ -228,6 +286,10 @@ static void beginCommon(uint16_t nodeId, bool gateway, uint8_t defaultChannel) {
     nextHop = millis();
   }
   WiFi.macAddress(myMac);
+
+  if (!devKeySet) {
+    Serial.println("[MESH] WARNING: no device key set (Mesh::setDeviceKey) — server will reject frames");
+  }
 
   if (esp_now_init() != ESP_OK) { Serial.println("[MESH] esp_now_init failed"); return; }
   esp_now_register_recv_cb(onRecv);

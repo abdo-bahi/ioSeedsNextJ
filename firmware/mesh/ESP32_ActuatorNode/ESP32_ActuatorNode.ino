@@ -17,6 +17,10 @@ const uint16_t NODE_ID         = 2;    // the server's mesh ID for this MCU (typ
 const uint8_t  DEFAULT_CHANNEL = 8;    // first channel to try; the node finds the right one
 const bool     SKIP_PAIRING    = true; // true: start ACTIVE without pairing (first tests); false: test pairing
 
+// The API key the app printed ONCE for THIS MCU (64 hex chars). Each board has its
+// own key: it signs every frame (HMAC), so this node cannot impersonate another one.
+const char* DEVICE_API_KEY = "PASTE_THIS_MCUS_API_KEY_HERE";
+
 #define RELAY_PIN        25     // default relay / MOSFET control pin
 #define RELAY_ACTIVE_LOW false  // true for relay boards that switch on a LOW output
 #define LED_STATUS       16
@@ -188,6 +192,7 @@ void setup() {
   writeRelayPin(0, false);                                         // always boot with relays OFF
   digitalWrite(LED_1, LOW);
 
+  Mesh::setDeviceKey(DEVICE_API_KEY);                      // sign every frame with this board's key
   Mesh::beginNode(NODE_ID, DEFAULT_CHANNEL, onMeshMessage);
   Mesh::mac(myMac);
   Serial.printf("[BOOT] actuator node %u, MAC %02X:%02X:%02X:%02X:%02X:%02X\n", NODE_ID,

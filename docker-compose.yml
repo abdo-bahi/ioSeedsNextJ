@@ -13,7 +13,8 @@ services:
       POSTGRES_USER:     ${DB_USER}
       POSTGRES_PASSWORD: ${DB_PASSWORD}
     ports:
-      - "5432:5432"
+      # Loopback only: the app and the worker both run on this host.
+      - "127.0.0.1:5432:5432"
     volumes:
       - db_data:/var/lib/postgresql/data
     healthcheck:
@@ -28,8 +29,10 @@ services:
     container_name: irrigation_mqtt
     restart: unless-stopped
     ports:
+      # Must stay reachable from the field gateways on the LAN.
+      # Put this behind a firewall / VPN, and add per-field MQTT users + ACLs.
       - "0.0.0.0:28883:1883"   # MQTT (1883 is inside a Windows-excluded port range on this host)
-      - "0.0.0.0:9001:9001"    # WebSocket (optional, for browser MQTT clients)
+      - "127.0.0.1:9001:9001"  # WebSocket: loopback only (browser debugging)
     volumes:
       - ./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf
       - ./docker/mosquitto_passwd:/mosquitto/config/passwd

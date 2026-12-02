@@ -8,7 +8,8 @@
 // a driver (ANALOG, DHT_TEMP, DHT_HUMIDITY) and the GPIO pin. Nothing is hardcoded here;
 // DEFAULT_SENSORS is only used until the first config arrives.
 //
-// Flashed with a numeric NODE_ID only; the field-wide pairing window binds its MAC to that
+// Flashed with a numeric NODE_ID and this board's own API key; the field-wide pairing
+// window binds its MAC to that
 // ID on the server. Until then it sends PAIR_REQ roughly every 5 s (only while a window is open).
 //
 // Libraries: IoSeedsMesh, DHT (Adafruit)
@@ -21,6 +22,11 @@
 const uint16_t NODE_ID         = 1;    // the server's mesh ID for this MCU (typed in "Add MCU")
 const uint8_t  DEFAULT_CHANNEL = 8;    // first channel to try; the node finds the right one
 const bool     SKIP_PAIRING    = true; // true: start ACTIVE without pairing (first tests); false: test pairing
+
+// The API key the app printed ONCE for THIS MCU (64 hex chars). Each board has its
+// own key: it signs every frame (HMAC), so this node cannot impersonate another one.
+// The gateway forwards the tag; the server checks it against this MCU's hash.
+const char* DEVICE_API_KEY = "PASTE_THIS_MCUS_API_KEY_HERE";
 
 #define DHT_TYPE   DHT11
 #define LED_STATUS 16   // blue: searching = very fast, waiting to pair = fast, read error = fast, normal = slow
@@ -234,6 +240,7 @@ void setup() {
   pinMode(LED_1, OUTPUT);
   analogReadResolution(12);
 
+  Mesh::setDeviceKey(DEVICE_API_KEY);                      // sign every frame with this board's key
   Mesh::beginNode(NODE_ID, DEFAULT_CHANNEL, onMeshMessage);
   Mesh::mac(myMac);
   Serial.printf("[BOOT] node %u, MAC %02X:%02X:%02X:%02X:%02X:%02X\n", NODE_ID,

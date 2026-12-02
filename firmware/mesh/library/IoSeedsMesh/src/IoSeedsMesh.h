@@ -4,6 +4,11 @@
 // HOW IT WORKS
 //  - Every message is a sealed Message: a small Header + a payload. Nobody edits it on the
 //    way, except the two hop fields (ttl, hops).
+//  - Every frame carries an 8-byte authentication tag (Header.auth). It is an
+//    HMAC-SHA256 over (version, type, src, dst, counter, len, payload), keyed with
+//    SHA256(the board's own API key). The gateway forwards the tag to the server, which
+//    checks it against the MCU that owns `src` — so a node cannot impersonate another.
+//    Repeaters never recompute it; they only decrement ttl / increment hops.
 //  - Every transmission is an ESP-NOW broadcast. Each node decides by ID what to do:
 //      already seen (src + counter)?  -> drop it
 //      addressed to me?               -> give it to the sketch, do NOT repeat it
@@ -62,17 +67,18 @@ enum SensorDriver : uint8_t {
 const uint8_t RF_VALUE = 0x01;   // value is valid
 const uint8_t RF_RAW   = 0x02;   // raw is valid (ADC reading)
 
-// ── The envelope (14 bytes). Only ttl and hops are changed by repeaters. ──
+// ── The envelope (22 bytes). Only ttl and hops are changed by repeaters. ──
 struct __attribute__((packed)) Header {
   uint8_t  version;   // VERSION
   uint8_t  type;      // Type
   uint16_t src;       // who created the message
   uint16_t dst;       // who it is for (GATEWAY_ID, a node ID, or BROADCAST_ID)
   uint32_t counter;   // with src it is the message's unique ID (kept across reboots)
-  uint8_t  flags;     // reserved (later: "secured" bit for authentication/encryption)
+  uint8_t  flags;     // reserved (later: "secured" bit)
   uint8_t  ttl;       // remaining repeats allowed
   uint8_t  hops;      // times it has been repeated (0 = heard directly from its source)
   uint8_t  len;       // payload length
+  uint8_t  auth[8];   // HMAC-SHA256(version..len + payload)[0..8], keyed with SHA256(API key)
 };
 
 struct __attribute__((packed)) Message {
@@ -128,7 +134,7 @@ struct __attribute__((packed)) ReportPayload {
 struct __attribute__((packed)) CommandPayload { uint16_t cmdId; uint8_t actuatorId; uint8_t action; };      // action: 1 = open/on, 0 = close/off
 struct __attribute__((packed)) AckPayload     { uint8_t forType; uint16_t refId; uint8_t result; };   // refId = cmdId / config version; result 0 = ok
 
-static_assert(sizeof(Header) == 14, "Header size");
+static_assert(sizeof(Header) == 22, "Header size");
 static_assert(sizeof(SensorDef) == 3, "SensorDef size");
 static_assert(sizeof(ConfigPayload) == 45, "ConfigPayload size");
 static_assert(sizeof(HelloPayload) == 7, "HelloPayload size");
@@ -153,6 +159,15 @@ uint8_t  maxHops();       // hop limit (nodes learn it from the beacon)
 bool     pairingOpen();   // gateway says "pairing window is open" (nodes)
 uint8_t  hops();          // repeats between the gateway's last beacon and us (255 = unknown)
 void     mac(uint8_t out[6]);
+
+// ── Authentication ──
+// Call once in setup(), BEFORE beginGateway()/beginNode(), with the API key printed
+// by the app for THIS board (64 hex chars). If it is not set, frames are signed with
+// an all-zero key and the server rejects them.
+void setDeviceKey(const char *hexKey);
+bool deviceKeySet();
+// Copies the 11 bytes the tag covers (version, type, src, dst, counter, len).
+void authPrefix(const Message &msg, uint8_t out[11]);
 
 // ── Gateway only ──
 void setBeacon(uint8_t hopLimit, bool open);   // hop limit and pairing flag announced to all nodes

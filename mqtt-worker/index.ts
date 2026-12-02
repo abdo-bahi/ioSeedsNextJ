@@ -2,6 +2,7 @@ import mqtt from "mqtt";
 import crypto from "crypto";
 import * as dotenv from "dotenv";
 import path from "path";
+import { z } from "zod";
 // Load .env manually from project root
 dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
@@ -14,6 +15,7 @@ import {
   MESH_ACK,
   meshCfg as buildMeshCfg,
   meshTopic,
+  type MeshActuatorForConfig,
   type MeshSensorForConfig,
 } from "../src/lib/mesh-config";
 
@@ -23,7 +25,7 @@ interface MQTTData {
   value?:      string | number
   rawValue?:   string | number
   unit?:       string
-  state?:      string | boolean
+  state?:      string | boolean | number
   status?:     string
   source?:     string
   apiKey?:     string
@@ -49,6 +51,43 @@ interface MQTTData {
   result?:     number   // ACK: 0 = ok
 }
 
+// ── Inbound payload schemas ────────────────────────────────────────
+// Everything arriving on the broker is untrusted: validate shape and ranges
+// before it ever reaches Prisma.
+const meshUpSchema = z.object({
+  apiKey: z.string().min(16).max(256),
+  deviceId: z.number().int().min(1).max(65534),
+  counter: z.number().int().min(0).max(0xffffffff),
+  hops: z.number().int().min(0).max(64).optional(),
+  ttl: z.number().int().min(0).max(64).optional(),
+  type: z.enum(["hello", "report", "pair_req", "ack"]),
+  hdr: z.string().regex(/^[0-9a-f]{22}$/i),
+  auth: z.string().regex(/^[0-9a-f]{16}$/i),
+  raw: z.string().max(256).optional(),
+  mac: z.string().regex(/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i).optional(),
+  cfgVersion: z.number().int().min(0).max(255).optional(),
+  data: z.unknown().optional(),
+  forType: z.enum(["pair_ok", "config", "command"]).optional(),
+  refId: z.number().int().min(0).max(65535).optional(),
+  result: z.number().int().min(0).max(255).optional(),
+});
+type MeshUp = z.infer<typeof meshUpSchema>;
+
+const deviceMessageSchema = z
+  .object({
+    apiKey: z.string().min(16).max(256),
+    value: z.union([z.string(), z.number()]).optional(),
+    rawValue: z.union([z.string(), z.number()]).optional(),
+    unit: z.string().max(16).optional(),
+    state: z.union([z.boolean(), z.string().max(16), z.number()]).optional(),
+    status: z.string().max(32).optional(),
+    source: z.enum(["will", "connect", "disconnect", "message", "status"]).optional(),
+    commandId: z.string().max(64).optional(),
+    batteryPercent: z.union([z.string(), z.number()]).optional(),
+    battery: z.union([z.string(), z.number()]).optional(),
+  })
+  .passthrough();
+
 // Normalise a battery value from a payload to a 0-100 number (or undefined).
 function parseBattery(data: MQTTData): number | undefined {
   const raw = data.batteryPercent ?? data.battery;
@@ -58,52 +97,100 @@ function parseBattery(data: MQTTData): number | undefined {
   return Math.min(100, Math.max(0, n));
 }
 
-// ── Simple HTTP server for receiving publish commands ──────────────
-const httpServer = http.createServer(async (req, res) => {
-  if (req.method !== "POST") {
-    res.writeHead(405);
-    res.end();
-    return;
+// ── HTTP publish bridge (Next.js server → broker) ──────────────────
+// This endpoint can actuate hardware, so it is deliberately narrow:
+//  - a single shared secret, compared in constant time, must be configured;
+//  - only server→device topics match the allowlist;
+//  - retained commands are refused (they would replay after a reboot);
+//  - the body is size-limited and schema-validated.
+// Bind it to loopback unless WORKER_BIND explicitly widens it.
+const PUBLISH_TOPIC_RE =
+  /^irrigation\/[A-Za-z0-9_-]{1,64}\/[A-Za-z0-9_-]{1,64}\/(mesh\/down|[A-Za-z0-9_-]{1,64}\/(config|sensors|actuators|schedules|thresholds|actuator\/[A-Za-z0-9_-]{1,64}\/cmd))$/;
+const MAX_BODY_BYTES = 16 * 1024;
+
+const publishBodySchema = z.object({
+  topic: z.string().regex(PUBLISH_TOPIC_RE),
+  payload: z.record(z.string(), z.unknown()),
+  retain: z.boolean().optional().default(false),
+});
+
+// Fail closed: an unset/short WORKER_SECRET disables the bridge entirely
+// (otherwise '' === undefined would let anyone publish).
+function workerSecretMatches(given: unknown): boolean {
+  const expected = process.env.WORKER_SECRET;
+  if (!expected || expected.length < 16) return false;
+  if (typeof given !== "string") return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+const httpServer = http.createServer((req, res) => {
+  const reply = (code: number, body: object) => {
+    res.writeHead(code, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+  };
+
+  if (req.method !== "POST") return reply(405, { error: "method" });
+  if (!workerSecretMatches(req.headers["x-worker-key"])) {
+    return reply(401, { error: "Unauthorized" });
   }
 
-  // Auth check
-  const workerKey = req.headers["x-worker-key"];
-  if (workerKey !== process.env.WORKER_SECRET) {
-    res.writeHead(401);
-    res.end(JSON.stringify({ error: "Unauthorized" }));
-    return;
-  }
-
-  // Parse body
-  let body = "";
-  req.on("data", (chunk) => {
-    body += chunk;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let tooBig = false;
+  req.on("data", (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      tooBig = true;
+      return;
+    }
+    chunks.push(chunk);
   });
   req.on("end", () => {
+    if (tooBig) return reply(413, { error: "Payload too large" });
+
+    let parsed: z.infer<typeof publishBodySchema>;
     try {
-      const { topic, payload, retain } = JSON.parse(body);
-      client.publish(topic, JSON.stringify(payload), {
-        qos: 2,
-        retain: retain === true, // keep the latest state on the broker
-      });
-      console.log(`📤 Published to ${topic}${retain === true ? " (retained)" : ""}`);
-      res.writeHead(200);
-      res.end(JSON.stringify({ ok: true }));
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const result = publishBodySchema.safeParse(body);
+      if (!result.success) return reply(400, { error: "Invalid publish request" });
+      parsed = result.data;
     } catch {
-      res.writeHead(500);
-      res.end(JSON.stringify({ error: "Failed" }));
+      return reply(400, { error: "Invalid JSON" });
     }
+
+    if (parsed.retain && parsed.topic.endsWith("/cmd")) {
+      return reply(400, { error: "Retained commands are refused" });
+    }
+
+    client.publish(parsed.topic, JSON.stringify(parsed.payload), {
+      qos: 2,
+      retain: parsed.retain,
+    });
+    console.log(`📤 Published to ${parsed.topic}${parsed.retain ? " (retained)" : ""}`);
+    reply(200, { ok: true });
   });
 });
 
-httpServer.listen(Number(process.env.WORKER_PORT ?? 3001), () => {
-  console.log(`📡 Worker HTTP server on port ${process.env.WORKER_PORT ?? 3001}`);
-});
+httpServer.listen(
+  Number(process.env.WORKER_PORT ?? 3001),
+  process.env.WORKER_BIND ?? "127.0.0.1",
+  () => {
+    console.log(
+      `📡 Worker HTTP server on ${process.env.WORKER_BIND ?? "127.0.0.1"}:${process.env.WORKER_PORT ?? 3001}`
+    );
+  }
+);
 
 // ✅ Create directly here — not from prisma/lib/prisma.ts
-const adapter = new PrismaPg({
-  connectionString: process.env.DATABASE_URL!,
-});
+// The worker must NOT run as the app's database role: it parses untrusted MQTT.
+// Point WORKER_DATABASE_URL at the least-privilege role (docker/postgres/worker-role.sql).
+const workerDbUrl = process.env.WORKER_DATABASE_URL || process.env.DATABASE_URL;
+if (!process.env.WORKER_DATABASE_URL) {
+  console.warn("⚠️  WORKER_DATABASE_URL not set — falling back to DATABASE_URL (full app role)");
+}
+const adapter = new PrismaPg({ connectionString: workerDbUrl! });
 const prisma = new PrismaClient({ adapter });
 
 const client = mqtt.connect(process.env.MQTT_BROKER_URL!, {
@@ -132,19 +219,81 @@ async function validateMCU(mcuId: string, fieldId: string, rawApiKey: string) {
   });
 }
 
-// Mesh v1: every node shares the gateway's API key, so a mesh frame only proves
-// "this sender belongs to the field". We accept any active MCU key of that field
-// and then resolve the real device by its numeric meshId.
-async function validateFieldApiKey(fieldId: string, rawApiKey: string) {
-  if (!rawApiKey) return null;
-  return await prisma.mCU.findFirst({
-    where: {
-      apiKeyHash: sha256(rawApiKey),
-      isActive: true,
-      fk_irrigationField: fieldId,
-    },
-    select: { id: true },
+// Mesh frames are authenticated twice:
+//  1. the MQTT envelope carries the GATEWAY's own API key (proves which field relayed it);
+//  2. the frame carries an 8-byte HMAC tag keyed with SHA256(the source node's API key).
+// The server stores only that SHA256 (apiKeyHash), so it can verify the tag without
+// keeping the raw device key. A node therefore cannot impersonate another node.
+async function findGatewayMCU(fieldId: string) {
+  return prisma.mCU.findFirst({
+    where: { fk_irrigationField: fieldId, isGateway: true, isActive: true },
+    select: { id: true, apiKeyHash: true },
   });
+}
+
+function hashEquals(rawApiKey: string, expectedHex: string): boolean {
+  if (!expectedHex) return false;
+  const got = Buffer.from(sha256(rawApiKey), "hex");
+  const want = Buffer.from(expectedHex, "hex");
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+
+// Numeric Mesh::Type values that may be forwarded by the gateway.
+const MESH_TYPE_NUM: Record<string, number> = {
+  hello: 3,
+  report: 4,
+  pair_req: 5,
+  ack: 9,
+};
+
+// HMAC-SHA256(prefix || payload)[0..8], where prefix is
+// version,type,src(LE16),dst(LE16),counter(LE32),len — exactly what the firmware signs.
+function verifyMeshFrame(apiKeyHashHex: string, frame: MeshUp): boolean {
+  const hdr = Buffer.from(frame.hdr, "hex");
+  const raw = Buffer.from(frame.raw ?? "", "base64");
+  if (hdr.length !== 11) return false;
+  if (hdr[0] !== 1) return false; // Mesh::VERSION
+  if (hdr[1] !== MESH_TYPE_NUM[frame.type]) return false;
+  if (hdr[10] !== raw.length) return false;
+  const src = hdr[2] | (hdr[3] << 8);
+  if (src !== frame.deviceId) return false;
+
+  const expected = crypto
+    .createHmac("sha256", Buffer.from(apiKeyHashHex, "hex"))
+    .update(hdr)
+    .update(raw)
+    .digest()
+    .subarray(0, 8);
+  const got = Buffer.from(frame.auth, "hex");
+  return got.length === 8 && crypto.timingSafeEqual(expected, got);
+}
+
+// Reject an exact replay of a frame we already accepted (MQTT can redeliver, and a
+// captured gateway payload could be replayed). Bounded so memory stays flat.
+const seenFrames = new Set<string>();
+const seenFrameOrder: string[] = [];
+function firstTimeFrame(mcuId: string, counter: number): boolean {
+  const key = `${mcuId}:${counter}`;
+  if (seenFrames.has(key)) return false;
+  seenFrames.add(key);
+  seenFrameOrder.push(key);
+  if (seenFrameOrder.length > 8192) {
+    const old = seenFrameOrder.shift();
+    if (old) seenFrames.delete(old);
+  }
+  return true;
+}
+
+// A re-paired / reflashed board restarts its counter. Forget its old counters so
+// the fresh sequence is accepted; the signature still proves it is the same key.
+function forgetFrames(mcuId: string) {
+  const prefix = `${mcuId}:`;
+  for (const key of seenFrames) {
+    if (key.startsWith(prefix)) seenFrames.delete(key);
+  }
+  for (let i = seenFrameOrder.length - 1; i >= 0; i--) {
+    if (seenFrameOrder[i].startsWith(prefix)) seenFrameOrder.splice(i, 1);
+  }
 }
 
 // A mesh frame names its source by the numeric ID flashed into the board.
@@ -179,6 +328,20 @@ async function loadMeshSensors(mcuId: string): Promise<MeshSensorForConfig[]> {
   });
 }
 
+// Actuators that participate in CONFIG: short wire ID + GPIO pin. Without this
+// list a node would fall back to its sketch's default pin after a resync.
+async function loadMeshActuators(mcuId: string): Promise<MeshActuatorForConfig[]> {
+  return prisma.actuator.findMany({
+    where: { fk_mcu: mcuId, isActive: true, meshActuatorId: { not: null } },
+    orderBy: { meshActuatorId: "asc" },
+    select: {
+      id: true,
+      meshActuatorId: true,
+      meshPin: true,
+    },
+  });
+}
+
 // Publish a server → mesh downlink. Commands are never retained: a retained
 // command would be replayed (and re-executed) after a gateway reboot.
 function publishMeshDown(
@@ -209,11 +372,12 @@ async function maybePushConfig(
   lastConfigPush.set(mcu.id, Date.now());
 
   const list = sensors ?? (await loadMeshSensors(mcu.id));
+  const actuators = await loadMeshActuators(mcu.id);
   const farmId = mcu.irrigationField.FarmingUnit!.id;
   publishMeshDown(farmId, mcu.fk_irrigationField, {
     cmd: "config",
     id: meshId,
-    cfg: buildMeshCfg(mcu, list),
+    cfg: buildMeshCfg(mcu, list, actuators),
   });
 }
 
@@ -302,7 +466,8 @@ async function setMCUPresence(
         fk_mcu:  mcu.id,
         fieldId: mcu.fk_irrigationField,
       },
-      (d) => broadcast("notification", d)
+      (d) => broadcast("notification", d),
+      prisma
     );
   }
 }
@@ -374,6 +539,7 @@ client.on("message", async (topic, payload) => {
 
     // Mesh frames: irrigation/<farm>/<field>/mesh/up
     // parts[3] is "mesh", not an MCU id, so they need their own branch.
+    // Shape + ranges are validated there before anything touches the DB.
     if (parts[3] === "mesh" && parts[4] === "up") {
       await handleMeshUp(fieldId, data);
       return;
@@ -381,9 +547,14 @@ client.on("message", async (topic, payload) => {
 
     // Firmware topics: irrigation/<farm>/<field>/<mcuId>/...
     const mcuId = parts[3];
+    const parsed = deviceMessageSchema.safeParse(data);
+    if (!parsed.success) {
+      console.warn(`⚠️  Rejected malformed payload on ${topic}`);
+      return;
+    }
 
     // Validate MCU
-    const mcu = await validateMCU(mcuId, fieldId, data.apiKey ?? "");
+    const mcu = await validateMCU(mcuId, fieldId, parsed.data.apiKey);
     if (!mcu) {
       console.warn(`⚠️  Rejected message — invalid apiKey for mcuId=${mcuId}`);
       return;
@@ -394,13 +565,13 @@ client.on("message", async (topic, payload) => {
 
     // Route by topic pattern
     if (parts[4] === "sensor" && parts[6] === "data") {
-      await handleSensorData(mcu, parts[5], data);
+      await handleSensorData(mcu, parts[5], parsed.data as MQTTData);
     } else if (parts[4] === "actuator" && parts[6] === "state") {
-      await handleActuatorState(mcu, parts[5], data);
+      await handleActuatorState(mcu, parts[5], parsed.data as MQTTData);
     } else if (parts[4] === "status") {
-      await handleMCUStatus(mcu, data);
+      await handleMCUStatus(mcu, parsed.data as MQTTData);
     } else if (parts[4] === "ack") {
-      await handleAck(mcu, data);
+      await handleAck(mcu, parsed.data as MQTTData);
     }
   } catch (err) {
     console.error("Message error:", err, "topic:", topic);
@@ -493,7 +664,6 @@ async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
 }
 
 // ── 2. Actuator state handler ──────────────────────────────────────
-  // A threshold may reference several sensors (sensorIds) with an aggregation
 async function handleActuatorState(mcu: MCU, actuatorId: string, data: MQTTData) {
   console.log(`⚡ Actuator ${actuatorId}: state=${data.state}`);
 
@@ -507,7 +677,8 @@ async function handleActuatorState(mcu: MCU, actuatorId: string, data: MQTTData)
     return;
   }
 
-  const newState = data.state === true || data.state === "true";
+  const newState =
+    data.state === true || data.state === "true" || data.state === 1 || data.state === "1";
   const batteryPercent = parseBattery(data);
   console.log('***********battery actuator'+batteryPercent);
 
@@ -543,7 +714,8 @@ async function handleActuatorState(mcu: MCU, actuatorId: string, data: MQTTData)
         fk_actuator: actuatorId,
         fieldId:     mcu.fk_irrigationField,
       },
-      (d) => broadcast("notification", d)
+      (d) => broadcast("notification", d),
+      prisma
     );
   }
 
@@ -628,34 +800,47 @@ async function handleAck(mcu: MCU, data: MQTTData) {
 
 // ── 5. Mesh frames (gateway → server) ──────────────────────────────
 // The gateway publishes one JSON object per mesh message on .../mesh/up.
-// Envelope: apiKey, deviceId (numeric mesh id), counter, hops, ttl, type.
-async function handleMeshUp(fieldId: string, data: MQTTData) {
-  const deviceId = Number(data.deviceId);
-  //The mesh header uses uint16_t src/dst, so the ID space is 0..65535
-  if (!Number.isInteger(deviceId) || deviceId < 1 || deviceId > 65534) {
-    console.warn(`⚠️  Mesh frame with invalid deviceId=${data.deviceId}`);
+// Envelope: apiKey (gateway's own key), deviceId (source mesh id), counter, hops,
+// ttl, type, hdr/auth/raw (the signed bytes the source node produced).
+async function handleMeshUp(fieldId: string, data: unknown) {
+  const parsed = meshUpSchema.safeParse(data);
+  if (!parsed.success) {
+    console.warn(`⚠️  Mesh frame rejected — malformed payload for field=${fieldId}`);
+    return;
+  }
+  const frame = parsed.data;
+
+  // 1) The relay must be the field's gateway, using the gateway's own key.
+  const gateway = await findGatewayMCU(fieldId);
+  if (!gateway || !hashEquals(frame.apiKey, gateway.apiKeyHash)) {
+    console.warn(`⚠️  Mesh frame rejected — not the gateway of field=${fieldId}`);
     return;
   }
 
-  const fieldKey = await validateFieldApiKey(fieldId, String(data.apiKey ?? ""));
-  if (!fieldKey) {
-    console.warn(`⚠️  Mesh frame rejected — invalid apiKey for field=${fieldId}`);
-    return;
-  }
-
-  const mcu = await findMeshMCU(fieldId, deviceId);
+  // 2) The named source must exist in this field...
+  const mcu = await findMeshMCU(fieldId, frame.deviceId);
   if (!mcu) {
-    console.warn(`⚠️  Mesh frame for unknown/unpaired meshId=${deviceId} in field=${fieldId}`);
+    console.warn(`⚠️  Mesh frame for unknown/unpaired meshId=${frame.deviceId} in field=${fieldId}`);
     return;
   }
 
-  switch (data.type) {
-    case "report":   await handleMeshReport(mcu, data); break;
-    case "hello":    await handleMeshHello(mcu, data); break;
-    case "pair_req": await handleMeshPairReq(mcu, data); break;
-    case "ack":      await handleMeshAck(mcu, data); break;
-    default:
-      console.warn(`⚠️  Unknown mesh frame type=${data.type} from meshId=${deviceId}`);
+  // 3) ...and its own key must have signed the frame (per-device identity).
+  if (!verifyMeshFrame(mcu.apiKeyHash, frame)) {
+    console.warn(`⚠️  Mesh frame rejected — bad signature for meshId=${frame.deviceId}`);
+    return;
+  }
+
+  // 4) Exact replays are dropped.
+  if (!firstTimeFrame(mcu.id, frame.counter)) {
+    console.warn(`⚠️  Mesh frame replay dropped (meshId=${frame.deviceId}, counter=${frame.counter})`);
+    return;
+  }
+
+  switch (frame.type) {
+    case "report":   await handleMeshReport(mcu, frame); break;
+    case "hello":    await handleMeshHello(mcu, frame); break;
+    case "pair_req": await handleMeshPairReq(mcu, frame); break;
+    case "ack":      await handleMeshAck(mcu, frame); break;
   }
 }
 
@@ -803,6 +988,7 @@ async function handleMeshPairReq(mcu: MeshMCU, data: MQTTData) {
   }
 
   const sensors = await loadMeshSensors(mcu.id);
+  const actuators = await loadMeshActuators(mcu.id);
 
   // First config version for a freshly paired node.
   const configVersion = Math.max(mcu.configVersion, 1);
@@ -814,6 +1000,7 @@ async function handleMeshPairReq(mcu: MeshMCU, data: MQTTData) {
       reportedConfigVersion: 0,
     },
   });
+  forgetFrames(mcu.id);
 
   await prisma.meshPairingWindow.update({
     where: { id: window.id },
@@ -825,7 +1012,7 @@ async function handleMeshPairReq(mcu: MeshMCU, data: MQTTData) {
     cmd: "pair_ok",
     id: mcu.meshId,
     mac,
-    cfg: buildMeshCfg(updated, sensors),
+    cfg: buildMeshCfg(updated, sensors, actuators),
   });
 
   await broadcast("mesh_paired", {

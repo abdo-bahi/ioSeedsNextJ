@@ -19,6 +19,7 @@
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <IoSeedsMesh.h>
+#include <mbedtls/base64.h>
 
 // ── Wi-Fi / MQTT ──────────────────────────────────────────────────
 const char* WIFI_SSID     = "IdoomFibre_Bh";
@@ -32,10 +33,10 @@ const char* MQTT_CLIENT   = "ioseeds-gateway";
 const char* FARM_ID  = "cmuzxl6ym0012u8bi1wb492yk";
 const char* FIELD_ID = "cmuzxl6yx0013u8bi9qfvg25u";
 
-// One shared API key for every node during v1. The server still checks that the
-// deviceId it receives belongs to this field; per-device keys come with the
-// security phase.
-const char* API_KEY  = "61f361be19768ed0d66da9ab2c31c12d4bd3167cfb7c4f960c4791b674aefb7a";
+// The gateway's OWN API key (printed once by the app for this MCU). It authenticates
+// the MQTT session and signs the gateway's beacons. Each node has its own key and
+// signs its own frames; the gateway only forwards those tags untouched.
+const char* API_KEY  = "PASTE_THE_GATEWAY_MCUS_API_KEY_HERE";
 
 char TOPIC_UP[96], TOPIC_DOWN[96];
 
@@ -64,6 +65,7 @@ struct Thr {
   ThrSensor sens[MAX_THR_SENSORS];
   uint8_t nAct;
   ThrActuator acts[MAX_THR_ACTUATORS];
+  int8_t lastDir;       // -1 idle, 0 last fired on min, 1 last fired on max
 };
 static Thr thrList[MAX_THR];
 static uint8_t thrCount = 0;
@@ -80,6 +82,9 @@ static Val *valSlot(uint16_t nodeId, uint8_t sensorId) {
   return nullptr;
 }
 
+// MQTT reconnect / serial diagnostics timers.
+uint32_t nextMqttTry = 0, lastDiag = 0;
+
 // ── Small helpers ─────────────────────────────────────────────────
 void macToStr(const uint8_t *m, char *out) {               // out needs 18 bytes
   snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
@@ -89,6 +94,26 @@ void parseMac(const char *s, uint8_t *m) {
   unsigned v[6] = {0};
   sscanf(s, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
   for (uint8_t i = 0; i < 6; i++) m[i] = (uint8_t)v[i];
+}
+
+// The server recomputes the HMAC over the exact signed bytes, so forward them as-is:
+//  - hdr  : the 11-byte prefix (version,type,src,dst,counter,len), hex
+//  - auth : the 8-byte tag, hex
+//  - raw  : the payload bytes, base64
+void hexEncode(const uint8_t *in, uint8_t n, char *out) {
+  static const char *H = "0123456789abcdef";
+  for (uint8_t i = 0; i < n; i++) {
+    out[i * 2]     = H[in[i] >> 4];
+    out[i * 2 + 1] = H[in[i] & 0x0F];
+  }
+  out[n * 2] = 0;
+}
+
+void base64Encode(const uint8_t *in, uint8_t n, char *out, size_t outSize) {
+  size_t olen = 0;
+  out[0] = 0;
+  if (n == 0) return;
+  if (mbedtls_base64_encode((unsigned char *)out, outSize, &olen, in, n) != 0) out[0] = 0;
 }
 
 // JSON: {"version":3,"intervalSec":10,
@@ -136,6 +161,20 @@ void onMeshMessage(const Mesh::Message &m) {
   doc["hops"]     = m.h.hops;                              // repeats needed (helps tune maxHops)
   doc["ttl"]      = m.h.ttl;
 
+  // Signed envelope: the server verifies `auth` over (hdr || raw) using the key of
+  // the MCU named by `deviceId`. The gateway never recomputes it.
+  {
+    uint8_t prefix[11];
+    char hdrHex[23], authHex[17], rawB64[140];
+    Mesh::authPrefix(m, prefix);
+    hexEncode(prefix, (uint8_t)sizeof(prefix), hdrHex);
+    hexEncode(m.h.auth, (uint8_t)sizeof(m.h.auth), authHex);
+    base64Encode(m.payload, m.h.len, rawB64, sizeof(rawB64));
+    doc["hdr"]  = hdrHex;
+    doc["auth"] = authHex;
+    if (m.h.len) doc["raw"] = rawB64;
+  }
+
   switch (m.h.type) {
     case Mesh::MSG_REPORT: {
       if (m.h.len < sizeof(Mesh::ReportPayload)) return;
@@ -181,7 +220,10 @@ void onMeshMessage(const Mesh::Message &m) {
         float res = agg / th.divisor;
         bool below = th.hasMin && res < th.minV;
         bool above = th.hasMax && res > th.maxV;
-        if (!below && !above) continue;
+        if (!below && !above) { th.lastDir = -1; continue; }   // back to normal: re-arm
+        int8_t dir = below ? 0 : 1;
+        if (dir == th.lastDir) continue;                       // already acted on this edge
+        th.lastDir = dir;
         bool state = below ? th.minAction : th.maxAction;
         for (uint8_t ai = 0; ai < th.nAct; ai++) {
           Mesh::CommandPayload cp;
@@ -190,7 +232,7 @@ void onMeshMessage(const Mesh::Message &m) {
           cp.action = state ? 1 : 0;
           if (th.acts[ai].nodeId == Mesh::GATEWAY_ID) continue;
           Mesh::sendMessage(Mesh::MSG_COMMAND, th.acts[ai].nodeId, &cp, sizeof(cp));
-          Serial.printf("[THR] triggered: node %u actuator %u -> %s\\n", th.acts[ai].nodeId, th.acts[ai].actuatorId, state ? "ON" : "OFF");
+          Serial.printf("[THR] triggered: node %u actuator %u -> %s\n", th.acts[ai].nodeId, th.acts[ai].actuatorId, state ? "ON" : "OFF");
         }
       }
       break;
@@ -238,9 +280,9 @@ void onMeshMessage(const Mesh::Message &m) {
 //  {"cmd":"pairing","open":true,"seconds":600}
 //  {"cmd":"pair_ok","id":1,"mac":"B0:B2:1C:44:7D:8C","cfg":{"version":1,"intervalSec":5,"sensors":[...]}}
 //  {"cmd":"config","id":1,"cfg":{"version":2,"intervalSec":10,"sensors":[...]}}
-//  {"cmd":"command","id":1,"cmdId":17,"action":1}
+//  {"cmd":"command","id":1,"actuatorId":2,"cmdId":17,"action":1}
 void onMqtt(char *topic, byte *payload, unsigned int length) {
-  StaticJsonDocument<1536> doc;
+  StaticJsonDocument<6144> doc;                            // thresholds for a whole field
   if (deserializeJson(doc, payload, length)) { Serial.println("[DOWN] bad JSON"); return; }
 
   const char *cmd = doc["cmd"] | "";
@@ -280,10 +322,12 @@ void onMqtt(char *topic, byte *payload, unsigned int length) {
 
   } else if (!strcmp(cmd, "command")) {
     Mesh::CommandPayload p;
-    p.cmdId  = doc["cmdId"] | 0;
-    p.action = doc["action"] | 0;
+    p.cmdId      = doc["cmdId"] | 0;
+    p.actuatorId = doc["actuatorId"] | 0;
+    p.action     = doc["action"] | 0;
     Mesh::sendMessage(Mesh::MSG_COMMAND, id, &p, sizeof(p));
-    Serial.printf("[DOWN] command %u (action %u) -> node %u\n", p.cmdId, p.action, id);
+    Serial.printf("[DOWN] command %u (actuator %u, action %u) -> node %u\n",
+                  p.cmdId, p.actuatorId, p.action, id);
 
   } else if (!strcmp(cmd, "thresholds")) {
     thrCount = 0;
@@ -293,6 +337,7 @@ void onMqtt(char *topic, byte *payload, unsigned int length) {
       Thr &th = thrList[thrCount++];
       memset(&th, 0, sizeof(th));
       th.used = true;
+      th.lastDir = -1;
       th.divisor = t["divisor"] | 1.0f;
       if (th.divisor == 0) th.divisor = 1;
       const char *agg = t["aggregation"] | "NONE";
@@ -324,6 +369,8 @@ void onMqtt(char *topic, byte *payload, unsigned int length) {
     Serial.printf("[DOWN] thresholds: %u loaded\n", thrCount);
 
   } else {
+    Serial.printf("[DOWN] unknown cmd '%s'\n", cmd);
+  }
 }
 
 // ── Connections (never block: the mesh must keep running) ─────────
@@ -367,11 +414,13 @@ void setup() {
   Serial.println("[WIFI] gateway MAC " + WiFi.macAddress());
 
   // 2) Start the mesh as the gateway. It consumes broadcasts for ID 0 and sends beacons.
+  Mesh::setDeviceKey(API_KEY);
   Mesh::beginGateway(onMeshMessage);
   Mesh::setBeacon(maxHops, false);
 
-  // 3) MQTT: a report frame can carry every sensor of a node, so leave room.
-  mqtt.setBufferSize(2048);
+  // 3) MQTT: reports carry every sensor of a node, and the server may push a
+  //    field-wide threshold set, so leave room in both directions.
+  mqtt.setBufferSize(6144);
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
   mqtt.setCallback(onMqtt);
 }

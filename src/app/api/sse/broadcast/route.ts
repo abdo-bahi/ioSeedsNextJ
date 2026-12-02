@@ -1,10 +1,18 @@
 import { sseEvents } from "@/lib/sse"
+import { timingSafeEqual } from "crypto"
+
+// Constant-time check; an unset/short secret disables the endpoint (fail closed).
+function workerSecretMatches(given: string | null): boolean {
+  const expected = process.env.WORKER_SECRET
+  if (!expected || expected.length < 16 || !given) return false
+  const a = Buffer.from(given)
+  const b = Buffer.from(expected)
+  return a.length === b.length && timingSafeEqual(a, b)
+}
 
 export async function POST(req: Request) {
-  console.log("📡 /api/sse/broadcast CALLED")
-
   const workerKey = req.headers.get("x-worker-key")
-  if (workerKey !== process.env.WORKER_SECRET) {
+  if (!workerSecretMatches(workerKey)) {
     return Response.json({ error: "Unauthorized" }, { status: 401 })
   }
 

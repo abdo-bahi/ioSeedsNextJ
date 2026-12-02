@@ -277,8 +277,8 @@ data:
       revealTitle: "مفتاح API الجديد — {{name}}"
       revealWarning: "⚠️ انسخ هذا المفتاح الآن. لن يُعرض مرة أخرى بعد الإغلاق."
       rawLabel:    "مفتاح API (خام)"
-      sketchHint:  "الاستخدام في برنامج ESP32"
-      sketchLine:  "const char* API_KEY = {{key}};"
+      sketchHint:  "مفتاح خاص بهذه اللوحة (برنامج ESP32)"
+      sketchLine:  "const char* DEVICE_API_KEY = {{key}};  // عقدة ; API_KEY للبوابة"
       maskedKey:   "••••••••••••••••"
       doneClose:   "لقد نسخت المفتاح — إغلاق"
   sensors:

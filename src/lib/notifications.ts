@@ -107,8 +107,10 @@ async function run(
 
 export async function notify(
   payload: NotifPayload,
-  push: (data: unknown) => void = sseEvents.notification
+  push: (data: unknown) => void = sseEvents.notification,
+  // Pass the worker's least-privilege client when calling from the MQTT worker.
+  db?: DB
 ) {
-  const { prisma } = await import("../../prisma/lib/prisma")
-  await run(prisma, payload, push)
+  const client = db ?? (await import("../../prisma/lib/prisma")).prisma
+  await run(client, payload, push)
 }

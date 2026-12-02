@@ -130,8 +130,11 @@ export async function syncThresholdsToGateway(fieldId: string) {
     include: { irrigationField: { include: { FarmingUnit: true } } },
   });
 
+  // A threshold is relevant to this field if any of its sensors OR any of its
+  // actuators lives here (multi-sensor thresholds may have no fk_sensor, and
+  // multi-actuator ones may have no fk_actuator).
   const thresholds = await prisma.threshold.findMany({
-    where: { isActive: true, actuator: { mcu: { fk_irrigationField: fieldId } } },
+    where: { isActive: true },
     include: { actuator: { include: { mcu: true } } },
   });
 
@@ -141,45 +144,65 @@ export async function syncThresholdsToGateway(fieldId: string) {
     const sensorIds =
       t.sensorIds && t.sensorIds.length ? t.sensorIds : (t.fk_sensor ? [t.fk_sensor] : []);
     const sensors = [];
+    let sensorInField = false;
     for (const sid of sensorIds) {
       const s = await prisma.sensor.findUnique({
         where: { id: sid },
-        select: { meshSensorId: true, mcu: { select: { meshId: true } } },
+        select: {
+          meshSensorId: true,
+          mcu: { select: { meshId: true, fk_irrigationField: true } },
+        },
       });
-      if (s?.mcu?.meshId != null && s.meshSensorId != null) {
+      if (s?.mcu?.fk_irrigationField === fieldId) sensorInField = true;
+      if (
+        s?.mcu?.meshId != null &&
+        s.meshSensorId != null &&
+        s.mcu.fk_irrigationField === fieldId
+      ) {
         sensors.push({ nodeId: s.mcu.meshId, sensorId: s.meshSensorId });
       }
     }
-    if (!sensors.length) continue;
+    if (!sensors.length || !sensorInField) continue;
 
-    const actions = (t.actions && Array.isArray(t.actions)
-      ? (t.actions as { actuatorId?: string; state?: boolean }[])
-      : (t.fk_actuator && t.minValueAction !== null
-          ? [{ actuatorId: t.fk_actuator, state: t.minValueAction }]
-          : []));
+    let actions: { actuatorId?: string; state?: boolean }[] = [];
+    if (Array.isArray(t.actions) && t.actions.length) {
+      actions = t.actions as { actuatorId?: string; state?: boolean }[];
+    } else if (t.fk_actuator) {
+      actions = [{ actuatorId: t.fk_actuator }];   // legacy single-actuator row
+    }
 
     const acts = [];
     for (const a of actions) {
       if (!a.actuatorId) continue;
       const act = await prisma.actuator.findUnique({
         where: { id: a.actuatorId },
-        select: { meshActuatorId: true, mcu: { select: { meshId: true } } },
+        select: {
+          meshActuatorId: true,
+          mcu: { select: { meshId: true, fk_irrigationField: true } },
+        },
       });
-      if (act?.mcu?.meshId != null && act.meshActuatorId != null) {
+      if (
+        act?.mcu?.meshId != null &&
+        act.meshActuatorId != null &&
+        act.mcu.fk_irrigationField === fieldId
+      ) {
         acts.push({ nodeId: act.mcu.meshId, actuatorId: act.meshActuatorId, state: a.state ?? false });
       }
     }
+    if (!acts.length) continue;
 
-    payload.push({
+    // Only send keys that exist: a JSON null would be read as 0 by the firmware.
+    const entry: Record<string, unknown> = {
       sensors,
       aggregation: t.aggregation ?? "NONE",
       divisor: t.divisor ?? 1,
-      minValue: t.minValue,
-      maxValue: t.maxValue,
       minValueAction: t.minValueAction ?? false,
       maxValueAction: t.maxValueAction ?? false,
       actuators: acts,
-    });
+    };
+    if (t.minValue !== null && t.minValue !== undefined) entry.minValue = t.minValue;
+    if (t.maxValue !== null && t.maxValue !== undefined) entry.maxValue = t.maxValue;
+    payload.push(entry);
   }
 
   if (gateway) {

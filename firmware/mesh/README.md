@@ -59,17 +59,20 @@ Frames are small and fixed: `Header` 14 B, `ConfigPayload` 28 B,
 
 ## Before flashing
 
-Each node only needs a numeric ID; everything else comes from the server.
+Each node needs a numeric ID **and its own API key**; everything else comes from
+the server. The key is shown once when the MCU is created (or regenerated) in the
+app — copy it before closing the dialog.
 
 | Sketch | Setting | Notes |
 |---|---|---|
 | all nodes | `NODE_ID` | 1..65534, unique in the field, must equal `MCU.meshId` in the DB |
+| all nodes | `DEVICE_API_KEY` | **that MCU's** 64-hex key; signs every frame (HMAC) |
 | all nodes | `DEFAULT_CHANNEL` | first channel to try; the node finds the gateway itself |
 | all nodes | `SKIP_PAIRING` | `true` for first bench tests, `false` for real pairing |
 | sensor | `DEFAULT_SENSORS` | fallback until CONFIG arrives: `{id, driver, pin}` entries |
 | actuator | `RELAY_PIN`, `RELAY_ACTIVE_LOW` | match your relay wiring |
 | gateway | Wi-Fi + MQTT + `FARM_ID` / `FIELD_ID` | must be the field that owns the nodes |
-| gateway | `API_KEY` | v1 uses one shared field key: use the key of an **active MCU** of that field |
+| gateway | `API_KEY` | the **gateway MCU's** own key (also authenticates the MQTT bridge) |
 
 Arduino IDE: ESP32 Dev Module, 4 MB. Libraries needed: `IoSeedsMesh`,
 `ArduinoJson` (v6), `PubSubClient`, `DHT sensor library` (Adafruit).
@@ -128,21 +131,31 @@ Two migrations are involved, in order:
 
 ## Topics and payloads
 
-Everything under one field uses one shared key (v1):
+The gateway authenticates the MQTT bridge with **its own** API key. Each node
+separately signs its frames with **its own** key, so one node cannot impersonate
+another:
 
 ```
 irrigation/<farmId>/<fieldId>/mesh/up     gateway → server
 irrigation/<farmId>/<fieldId>/mesh/down   server  → gateway
 ```
 
-Gateway → server (`deviceId` is the numeric mesh ID, `counter` is the envelope ID):
+Every frame header carries an 8-byte tag:
+`HMAC-SHA256(version,type,src,dst,counter,len || payload)[0..8]`, keyed with
+`SHA256(the source node's API key)`. The server stores that SHA256 only
+(`MCU.apiKeyHash`), so it can verify without keeping the raw key. Repeaters relay
+the tag untouched.
+
+Gateway → server (`deviceId` is the numeric mesh ID, `counter` is the envelope ID;
+`hdr`/`auth`/`raw` are what the source node signed):
 
 ```json
-{"apiKey":"…","deviceId":3,"counter":128,"hops":1,"ttl":3,"type":"report","cfgVersion":1,
+{"apiKey":"<gateway key>","deviceId":3,"counter":128,"hops":1,"ttl":3,"type":"report","cfgVersion":1,
+ "hdr":"0103000300…","auth":"9f12c4…","raw":"AAAA…",
  "data":[{"sensorId":1,"rawValue":2130},{"sensorId":2,"value":27.8}]}
-{"apiKey":"…","deviceId":3,"counter":129,"hops":0,"ttl":4,"type":"hello","mac":"B0:B2:…","cfgVersion":1}
-{"apiKey":"…","deviceId":3,"counter":130,"hops":0,"ttl":4,"type":"pair_req","mac":"B0:B2:…","cfgVersion":0}
-{"apiKey":"…","deviceId":3,"counter":131,"hops":0,"ttl":4,"type":"ack","forType":"command","refId":17,"result":0}
+{"apiKey":"…","deviceId":3,"counter":129,"hops":0,"ttl":4,"type":"hello","mac":"B0:B2:…","cfgVersion":1, "hdr":"…","auth":"…","raw":"…"}
+{"apiKey":"…","deviceId":3,"counter":130,"hops":0,"ttl":4,"type":"pair_req","mac":"B0:B2:…","cfgVersion":0, "hdr":"…","auth":"…","raw":"…"}
+{"apiKey":"…","deviceId":3,"counter":131,"hops":0,"ttl":4,"type":"ack","forType":"command","refId":17,"result":0, "hdr":"…","auth":"…","raw":"…"}
 ```
 
 A `report` may also use the object-map form
@@ -159,7 +172,7 @@ Server → gateway:
  "cfg":{"version":1,"intervalSec":10,"sensors":[{"id":1,"driver":1,"pin":32},{"id":2,"driver":2,"pin":22}]}}
 {"cmd":"config","id":3,
  "cfg":{"version":2,"intervalSec":30,"sensors":[{"id":1,"driver":1,"pin":32}]}}
-{"cmd":"command","id":3,"cmdId":17,"action":1}
+{"cmd":"command","id":3,"actuatorId":2,"cmdId":17,"action":1}
 ```
 
 `driver`: `1` ANALOG, `2` DHT_TEMP, `3` DHT_HUMIDITY. `action`: `1` =
@@ -186,19 +199,30 @@ executed again after a gateway reboot.
 
 ## Known limitations (v2)
 
-- Shared API key per field; PAIR_REQ is unauthenticated and frames are
-  plaintext. AEAD, network/device keys and secure boot are the next security phase.
-- `PAIR_REQ` is accepted only for an existing, active MCU of that field and only
-  inside an open window; a different MAC on a bound MCU requires the
-  "replace" path (`mesh.openPairing({ replace: true })`).
+- Frames are **authenticated** (per-device HMAC tag over header + payload) but not
+  encrypted: payloads are readable by anyone in radio range, and the auth tag only
+  proves origin/integrity. AEAD, per-field network keys and secure boot are the
+  next security phase.
+- **Only uplinks are verified by the server.** Nodes do not verify server→node
+  frames (that needs a network key), so an in-range attacker could still inject a
+  COMMAND/CONFIG addressed to a node. Use the pairing window only when needed and
+  keep `maxHops` low until AEAD lands.
+- `PAIR_REQ` is accepted only for an existing, active MCU of that field, only
+  inside an open window, **and only if it carries a valid per-device signature**;
+  a different MAC on a bound MCU requires the "replace" path
+  (`mesh.openPairing({ replace: true })`).
 - The pairing window lives in the gateway's RAM: a gateway reboot mid-window
   forgets it (re-open it from the app).
 - Sleepy nodes, listen windows, battery reporting over the mesh, NEIGHBORS/
   topology and unicast routing are not built.
 - One gateway per field (the downlink topic is per field, not per node).
-- Regenerating the API key of the MCU whose key the gateway uses breaks the whole
-  field until the gateway sketch is reflashed with the new key.
-- Server-side replay protection is not implemented yet (single `(src, counter)`
-  dedup happens in the mesh library only). This belongs with the AEAD phase.
+- Regenerating an MCU's API key breaks that board until the sketch is reflashed
+  with the new key. Regenerating the **gateway's** key breaks the whole field's
+  MQTT bridge until the gateway is reflashed.
+- Replay protection is in-memory in the worker (bounded `(mcu, counter)` set); a
+  worker restart forgets it. Durable replay protection belongs with the AEAD phase.
+- Erasing a board's flash resets its counter. If NVS is wiped (not a normal sketch
+  upload), re-pair that board: pairing clears its old counter entries in the
+  worker's replay cache.
 - A node can report at most 8 sensors (`Mesh::MAX_SENSORS`); extra rows are
   ignored by the firmware and rejected by the payload size.

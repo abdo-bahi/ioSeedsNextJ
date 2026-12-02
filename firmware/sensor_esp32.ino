@@ -21,7 +21,8 @@ const char* MCU_ID      = "cmuzxl6zi0016u8bixk8c69xi";
 const char* SENSOR_ID   = "cmuzxl7020019u8biaynmuxoi"; // Sensor-A1-Moisture
 const char* SENSOR_ID_TEMP = "cmuzxl709001au8bizrytcdun"; // Sensor-A1-Temp
 const char* ACTUATOR_ID = "cmuzxl70t001du8bifgcscybc";
-const char* API_KEY     = "61f361be19768ed0d66da9ab2c31c12d4bd3167cfb7c4f960c4791b674aefb7a";
+// The API key the app printed ONCE for this MCU. Never commit a real key.
+const char* API_KEY     = "PASTE_THIS_MCUS_API_KEY_HERE";
 
 // ── Pins ──────────────────────────────────────────────────────────
 #define DHT_PIN     22   // DHT11 data pin
