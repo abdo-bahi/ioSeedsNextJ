@@ -343,7 +343,7 @@ model Actuator {
 }
 
 model EnvironmentData {
-  id        String   @id @default(cuid())
+  id        String   @default(cuid())
   value     Float
   rawValue  Float?
   createdAt DateTime @default(now())
@@ -352,6 +352,11 @@ model EnvironmentData {
 
   fk_action String?
   action    Actions? @relation(fields: [fk_action], references: [id], onDelete: SetNull)
+
+  // TimescaleDB hypertables partition on `createdAt`, so every unique key must
+  // include it. The app never looks a reading up by `id` alone.
+  @@id([id, createdAt])
+  @@index([fk_sensor, createdAt])
 }
 
 model Actions {
@@ -523,6 +528,9 @@ model Threshold {
   // Actions
   minValueAction Boolean?    // what to do when below min
   maxValueAction Boolean?    // what to do when above max
+
+  // Send an in-app/email notification when this threshold fires (edge-triggered).
+  notify         Boolean @default(true)
 
   // Extra actuator actions: [{ "actuatorId": "...", "state": true|false }]
   actions        Json?

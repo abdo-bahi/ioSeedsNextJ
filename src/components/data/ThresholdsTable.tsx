@@ -10,7 +10,7 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Plus, Pencil, Trash2 } from "lucide-react"
+import { Plus, Pencil, Trash2, Bell, BellOff } from "lucide-react"
 import { t, type I18nKey } from "@/i18n"
 import { usePermissions } from "@/hooks/use-permissions"
 
@@ -37,6 +37,7 @@ type ThresholdForm = {
   minValueAction: "true" | "false" | ""   // ← string for select
   maxValueAction: "true" | "false" | ""
   isActive:       boolean
+  notify:         boolean
 }
 
 const emptyForm: ThresholdForm = {
@@ -49,6 +50,7 @@ const emptyForm: ThresholdForm = {
   minValueAction: "", 
   maxValueAction: "",  
   isActive:       true,
+  notify:         true,
 }
 
 // ── Threshold Modal ───────────────────────────────────────────────
@@ -221,6 +223,26 @@ function ThresholdModal({
             </button>
           </div>
 
+          {/* notify on threshold reached */}
+          <div className="flex items-center justify-between p-3 rounded-lg border border-border bg-canvas">
+            <div>
+              <p className="text-[13px] font-medium text-foreground">{t("data.thresholds.form.notify")}</p>
+              <p className="text-[10px] text-muted-foreground mt-0.5">
+                {t("data.thresholds.form.notifyHint")}
+              </p>
+            </div>
+            <button
+              onClick={() => set("notify", !form.notify)}
+              className={`w-10 h-6 rounded-full transition-colors relative shrink-0 ${
+                form.notify ? "bg-primary" : "bg-border"
+              }`}
+            >
+              <span className={`absolute top-0.5 left-0.5 h-5 w-5 bg-card rounded-full shadow transition-transform ${
+                form.notify ? "translate-x-4" : "translate-x-0.5"
+              }`} />
+            </button>
+          </div>
+
         </div>
 
         <DialogFooter className="gap-2">
@@ -314,6 +336,7 @@ export function ThresholdsTable({
       minValueAction: form.minValueAction !== "" ? form.minValueAction === "true" : undefined,
       maxValueAction: form.maxValueAction !== "" ? form.maxValueAction === "true" : undefined,
       isActive:       form.isActive,
+      notify:         form.notify,
     })
   }
 
@@ -330,6 +353,7 @@ export function ThresholdsTable({
       minValueAction: form.minValueAction === "" ? null : form.minValueAction === "true",
       maxValueAction: form.maxValueAction === "" ? null : form.maxValueAction === "true",
       isActive:       form.isActive,
+      notify:         form.notify,
     })
   }
 
@@ -435,22 +459,29 @@ export function ThresholdsTable({
 
                 {/* Name */}
                 <td className="px-4 py-3.5 font-medium text-foreground">
-                  {row.name ?? "—"}
+                  <div className="flex items-center gap-1.5">
+                    {row.notify ? (
+                      <Bell className="h-3.5 w-3.5 text-primary" aria-label={t("data.thresholds.form.notify")} />
+                    ) : (
+                      <BellOff className="h-3.5 w-3.5 text-muted-foreground" aria-label={t("data.thresholds.form.notify")} />
+                    )}
+                    {row.name ?? "—"}
+                  </div>
                 </td>
 
                 {/* Sensor */}
                 <td className="px-4 py-3.5 text-muted-foreground">
-                  <div>{row.sensor.name}</div>
+                  <div>{row.sensor?.name ?? "—"}</div>
                   <div className="text-[10px] text-muted-foreground">
-                    {row.sensor.fk_sensorType}
+                    {row.sensor?.fk_sensorType ?? ""}
                   </div>
                 </td>
 
                 {/* Actuator */}
                 <td className="px-4 py-3.5 text-muted-foreground">
-                  <div>{row.actuator.name}</div>
+                  <div>{row.actuator?.name ?? "—"}</div>
                   <div className="text-[10px] text-muted-foreground">
-                    {row.actuator.actuatorType?.name}
+                    {row.actuator?.actuatorType?.name ?? ""}
                   </div>
                 </td>
 
@@ -570,6 +601,7 @@ export function ThresholdsTable({
             minValueAction: editThreshold.minValueAction == null ? "" : editThreshold.minValueAction ? "true" : "false",
             maxValueAction: editThreshold.maxValueAction == null ? "" : editThreshold.maxValueAction ? "true" : "false",
             isActive:       editThreshold.isActive,
+            notify:         editThreshold.notify ?? true,
           }}
         />
       )}

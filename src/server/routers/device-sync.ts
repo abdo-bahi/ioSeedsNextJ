@@ -150,6 +150,13 @@ export async function syncThresholdsToGateway(fieldId: string) {
         where: { id: sid },
         select: {
           meshSensorId: true,
+          // The gateway evaluates thresholds on physical values, so it needs
+          // the same analog calibration the worker applies on ingest.
+          rowValueConversion: true,
+          minAnalogue: true,
+          maxAnalogue: true,
+          minToConvertValue: true,
+          maxToConvertValue: true,
           mcu: { select: { meshId: true, fk_irrigationField: true } },
         },
       });
@@ -159,7 +166,15 @@ export async function syncThresholdsToGateway(fieldId: string) {
         s.meshSensorId != null &&
         s.mcu.fk_irrigationField === fieldId
       ) {
-        sensors.push({ nodeId: s.mcu.meshId, sensorId: s.meshSensorId });
+        sensors.push({
+          nodeId: s.mcu.meshId,
+          sensorId: s.meshSensorId,
+          convert: s.rowValueConversion === true,
+          aMin: s.minAnalogue,
+          aMax: s.maxAnalogue,
+          vMin: s.minToConvertValue,
+          vMax: s.maxToConvertValue,
+        });
       }
     }
     if (!sensors.length || !sensorInField) continue;
@@ -192,7 +207,9 @@ export async function syncThresholdsToGateway(fieldId: string) {
     if (!acts.length) continue;
 
     // Only send keys that exist: a JSON null would be read as 0 by the firmware.
+    // `id` is echoed back with the edge so the worker can notify the right row.
     const entry: Record<string, unknown> = {
+      id: t.id,
       sensors,
       aggregation: t.aggregation ?? "NONE",
       divisor: t.divisor ?? 1,
@@ -207,10 +224,11 @@ export async function syncThresholdsToGateway(fieldId: string) {
 
   if (gateway) {
     const farmId = gateway.irrigationField.FarmingUnit!.id;
+    // Retained so a gateway that reboots restores its threshold set on subscribe.
     await publishToMCU(`irrigation/${farmId}/${fieldId}/mesh/down`, {
       cmd: "thresholds",
       thresholds: payload,
-    });
+    }, { retain: true });
   }
 
   // Direct (non-mesh) nodes still receive thresholds on their own topic.

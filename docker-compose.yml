@@ -16,12 +16,35 @@ services:
       # Loopback only: the app and the worker both run on this host.
       - "127.0.0.1:5432:5432"
     volumes:
+      # TimescaleDB is PostgreSQL 16 + the extension, so it is a drop-in for the
+      # same data directory. The extension is enabled by the hypertable migration.
       - db_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # ── One-shot: create/refresh the least-privilege worker DB role ──────────────
+  # Runs after the database is healthy, then exits. Safe to re-run.
+  # Set WORKER_DB_PASSWORD in .env first; when it is empty this service skips.
+  db-worker-init:
+    image: timescale/timescaledb:latest-pg16
+    container_name: irrigation_db_worker_init
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${DB_PASSWORD}
+      DB_USER: ${DB_USER}
+      DB_NAME: ${DB_NAME}
+      WORKER_DB_USER: ${WORKER_DB_USER:-ioseeds_worker}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:-}
+    volumes:
+      - ./docker/postgres/worker-role.sql:/worker-role.sql:ro
+      - ./docker/postgres/init-worker-role.sh:/init-worker-role.sh:ro
+    entrypoint: ["/bin/sh", "/init-worker-role.sh"]
 
   # ── Mosquitto MQTT Broker ────────────────────────────────────────────────────
   mosquitto:

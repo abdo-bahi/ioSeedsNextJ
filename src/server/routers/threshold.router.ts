@@ -74,6 +74,7 @@ export const thresholdRouter = router({
       maxValue:       z.number().nullable().optional(),
       minValueAction: z.boolean().nullable().optional(),
       maxValueAction: z.boolean().nullable().optional(),
+      notify:         z.boolean().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
       await assertCan(ctx.user.id, "thresholds", await resolveFieldByActuator(input.fk_actuator), "canCreate")
@@ -92,6 +93,7 @@ export const thresholdRouter = router({
           minValue: threshold.minValue ?? null,
           maxValue: threshold.maxValue ?? null,
           isActive: threshold.isActive,
+          notify: threshold.notify,
         },
         fk_user: ctx.user.id,
       })
@@ -126,6 +128,7 @@ export const thresholdRouter = router({
       maxValue:       z.number().nullable().optional(),
       minValueAction: z.boolean().nullable().optional(),
       maxValueAction: z.boolean().nullable().optional(),
+      notify:         z.boolean().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
       const { id, ...data } = input
@@ -142,6 +145,7 @@ export const thresholdRouter = router({
           minValueAction:  true,
           maxValueAction:  true,
           isActive:        true,
+          notify:          true,
         }
       })
 
@@ -168,6 +172,7 @@ export const thresholdRouter = router({
           minValueAction: threshold.minValueAction ?? null,
           maxValueAction: threshold.maxValueAction ?? null,
           isActive:       threshold.isActive,
+          notify:         threshold.notify,
         },
         fk_user: ctx.user.id,
       })
@@ -208,8 +213,9 @@ export const thresholdRouter = router({
         fk_user: ctx.user.id,
       })
 
-      if (threshold?.actuator && threshold.actuator.fk_mcu) {
-        await syncThresholdsToMCU(threshold.actuator.fk_mcu)
+      if (threshold?.fk_actuator) {
+        const f = await resolveFieldByActuator(threshold.fk_actuator)
+        if (f) await syncThresholdsToGateway(f)
       }
 
       return { success: true }
@@ -250,42 +256,3 @@ export const thresholdRouter = router({
     }),
 })
 
-// ── Sync all thresholds for an MCU via MQTT ───────────────────────
-async function syncThresholdsToMCU(mcuId: string) {
-  const { publishToMCU } = await import("@/lib/mqtt-publish")
-
-  const mcu = await prisma.mCU.findUnique({
-    where:   { id: mcuId },
-    include: {
-      irrigationField: { include: { FarmingUnit: true } }
-    }
-  })
-
-  if (!mcu) return
-
-  const thresholds = await prisma.threshold.findMany({
-    where:    { isActive: true, actuator: { fk_mcu: mcuId } },
-    orderBy:  { priority: "asc" },
-    select: {
-      id:             true,
-      priority:       true,
-      fk_sensor:      true,
-      fk_actuator:    true,
-      minValue:       true,
-      maxValue:       true,
-      minValueAction: true,
-      maxValueAction: true,
-    }
-  })
-
-  await publishToMCU(
-    `irrigation/${mcu.irrigationField.FarmingUnit!.id}/${mcu.fk_irrigationField}/${mcuId}/thresholds`,
-    {
-      commandId:  `thresholds-${Date.now()}`,
-      thresholds,
-    },
-    { retain: true }
-  )
-
-  console.log(`📤 Synced ${thresholds.length} thresholds to MCU ${mcu.name}`)
-}

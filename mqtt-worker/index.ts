@@ -45,6 +45,8 @@ interface MQTTData {
   cfgVersion?: number
   // REPORT: [{ sensorId, value?, rawValue? }] or { "<sensorId>": { value } }
   data?:       unknown
+  // REPORT: threshold edges the gateway fired, for notifications.
+  thr?:        { id: string; dir: number; value: number }[]
   // ACK: explicit name of the acknowledged message ("pair_ok" | "config" | "command")
   forType?:    string
   refId?:      number   // ACK: cmdId or config version
@@ -67,6 +69,18 @@ const meshUpSchema = z.object({
   mac: z.string().regex(/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i).optional(),
   cfgVersion: z.number().int().min(0).max(255).optional(),
   data: z.unknown().optional(),
+  // Threshold edges evaluated on the gateway for this REPORT. The gateway is
+  // authenticated by its own MQTT key; these are not part of the node's HMAC.
+  thr: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(64),
+        dir: z.number().int().min(0).max(1),   // 0 = min, 1 = max
+        value: z.number(),                     // aggregated value after divisor
+      })
+    )
+    .max(16)
+    .optional(),
   forType: z.enum(["pair_ok", "config", "command"]).optional(),
   refId: z.number().int().min(0).max(65535).optional(),
   result: z.number().int().min(0).max(255).optional(),
@@ -185,12 +199,28 @@ httpServer.listen(
 
 // ✅ Create directly here — not from prisma/lib/prisma.ts
 // The worker must NOT run as the app's database role: it parses untrusted MQTT.
-// Point WORKER_DATABASE_URL at the least-privilege role (docker/postgres/worker-role.sql).
-const workerDbUrl = process.env.WORKER_DATABASE_URL || process.env.DATABASE_URL;
-if (!process.env.WORKER_DATABASE_URL) {
-  console.warn("⚠️  WORKER_DATABASE_URL not set — falling back to DATABASE_URL (full app role)");
+// Preferred: WORKER_DATABASE_URL. Otherwise WORKER_DB_PASSWORD switches the
+// DATABASE_URL credentials to the least-privilege role created by
+// docker/postgres/worker-role.sql (run automatically by `db-worker-init`).
+function resolveWorkerDatabaseUrl(): string {
+  if (process.env.WORKER_DATABASE_URL) return process.env.WORKER_DATABASE_URL;
+
+  const base = process.env.DATABASE_URL;
+  const password = process.env.WORKER_DB_PASSWORD;
+  if (base && password) {
+    const url = new URL(base);
+    url.username = process.env.WORKER_DB_USER || "ioseeds_worker";
+    url.password = password;
+    return url.toString();
+  }
+
+  console.warn(
+    "⚠️  WORKER_DATABASE_URL / WORKER_DB_PASSWORD not set — falling back to DATABASE_URL (full app role)"
+  );
+  return base!;
 }
-const adapter = new PrismaPg({ connectionString: workerDbUrl! });
+
+const adapter = new PrismaPg({ connectionString: resolveWorkerDatabaseUrl() });
 const prisma = new PrismaClient({ adapter });
 
 const client = mqtt.connect(process.env.MQTT_BROKER_URL!, {
@@ -903,9 +933,90 @@ function reportEntries(raw: unknown): ReportEntry[] {
   return out;
 }
 
+// The gateway evaluates thresholds locally (it sees every REPORT) and reports
+// the edges it just fired in `thr`. The worker does not re-evaluate anything;
+// it only turns those edges into notifications for thresholds that opted in.
+async function handleThresholdEvents(mcu: MeshMCU, events: unknown) {
+  if (!Array.isArray(events) || events.length === 0) return;
+
+  for (const raw of events) {
+    const e = raw as { id?: unknown; dir?: unknown; value?: unknown };
+    if (typeof e.id !== "string" || !e.id) continue;
+
+    const threshold = await prisma.threshold.findFirst({
+      where: { id: e.id, isActive: true },
+      select: {
+        name: true,
+        notify: true,
+        fk_sensor: true,
+        sensorIds: true,
+        fk_actuator: true,
+        actions: true,
+      },
+    });
+    if (!threshold || !threshold.notify) continue;
+
+    // The event came from this field's gateway, but only notify if the
+    // threshold's sensors or actuators really live in that field.
+    const sensorIds =
+      threshold.sensorIds.length > 0
+        ? threshold.sensorIds
+        : threshold.fk_sensor
+          ? [threshold.fk_sensor]
+          : [];
+
+    let inField = false;
+    if (sensorIds.length) {
+      inField = !!(await prisma.sensor.findFirst({
+        where: {
+          id: { in: sensorIds },
+          mcu: { fk_irrigationField: mcu.fk_irrigationField },
+        },
+        select: { id: true },
+      }));
+    }
+
+    const actionIds = Array.isArray(threshold.actions)
+      ? (threshold.actions as { actuatorId?: string }[])
+          .map((a) => a.actuatorId)
+          .filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+    if (threshold.fk_actuator) actionIds.push(threshold.fk_actuator);
+
+    if (!inField && actionIds.length) {
+      inField = !!(await prisma.actuator.findFirst({
+        where: {
+          id: { in: actionIds },
+          mcu: { fk_irrigationField: mcu.fk_irrigationField },
+        },
+        select: { id: true },
+      }));
+    }
+    if (!inField) continue;
+
+    const dir = e.dir === 1 || e.dir === "1" ? 1 : 0;
+    const value = typeof e.value === "number" && Number.isFinite(e.value) ? e.value : null;
+
+    await notify(
+      {
+        type: dir === 0 ? "MIN_THRESHOLD" : "MAX_THRESHOLD",
+        title: dir === 0 ? "📉 Seuil minimum atteint" : "📈 Seuil maximum atteint",
+        message: `${threshold.name ?? "Seuil"}${value === null ? "" : ` : ${value}`}`,
+        fk_sensor: threshold.fk_sensor ?? sensorIds[0],
+        fk_actuator: threshold.fk_actuator ?? actionIds[0],
+        fk_mcu: mcu.id,
+        fieldId: mcu.fk_irrigationField,
+      },
+      (d) => broadcast("notification", d),
+      prisma
+    );
+  }
+}
+
 // One REPORT may contain any number of configured sensors. Each reading is
-// written through the normal sensor path, so conversion, thresholds and the
-// live dashboard keep working unchanged.
+// written through the normal sensor path, so conversion and the live dashboard
+// keep working unchanged. Thresholds are evaluated on the gateway; the report
+// carries the edges it fired in `thr`.
 async function handleMeshReport(mcu: MeshMCU, data: MQTTData) {
   await touchMCU(mcu);
   await recordReportedVersion(mcu, data.cfgVersion);
@@ -931,6 +1042,7 @@ async function handleMeshReport(mcu: MeshMCU, data: MQTTData) {
     });
   }
 
+  await handleThresholdEvents(mcu, data.thr);
   await maybePushConfig(mcu, sensors);
 }
 

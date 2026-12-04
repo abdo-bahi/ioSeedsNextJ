@@ -472,6 +472,8 @@ const fr = {
         "minHint": "Ex: humidité < 30% → ouvrir la vanne",
         "maxHint": "Ex: température < 0°C → fermer la vanne (antigel)",
         "isActive": "Seuil actif",
+        "notify": "Notifier au déclenchement",
+        "notifyHint": "Envoyer une notification quand ce seuil est atteint",
       },
     },
     "calibration": {
@@ -1395,6 +1397,8 @@ const ar = {
         "minHint": "مثال: الرطوبة < 30% → افتح الصمام",
         "maxHint": "مثال: الحرارة < 0°C → أغلق الصمام (مضاد للتجمد)",
         "isActive": "العتبة نشطة",
+        "notify": "إشعار عند بلوغ العتبة",
+        "notifyHint": "إرسال إشعار عند بلوغ هذه العتبة",
       },
     },
     "calibration": {

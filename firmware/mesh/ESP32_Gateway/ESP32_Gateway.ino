@@ -52,9 +52,16 @@ uint32_t pairingUntil = 0;
 #define MAX_THR 8
 #define MAX_THR_SENSORS 5
 #define MAX_THR_ACTUATORS 4
-struct ThrSensor { uint16_t nodeId; uint8_t sensorId; };
+struct ThrSensor {
+  uint16_t nodeId;
+  uint8_t  sensorId;
+  bool     convert;     // apply the analog calibration below
+  float    aMin, aMax;  // raw ADC range
+  float    vMin, vMax;  // physical range
+};
 struct ThrActuator { uint16_t nodeId; uint8_t actuatorId; uint8_t state; };
 struct Thr {
+  char id[32];          // DB threshold id, echoed in the report's `thr` edges
   bool used;
   uint8_t agg;          // 0 NONE 1 AVG 2 MIN 3 MAX 4 SUM
   float divisor;
@@ -80,6 +87,26 @@ static Val *valSlot(uint16_t nodeId, uint8_t sensorId) {
     if (valCache[i].nodeId == nodeId && valCache[i].sensorId == sensorId) return &valCache[i];
   if (valCount < 32) { valCache[valCount].nodeId = nodeId; valCache[valCount].sensorId = sensorId; valCache[valCount].valid = false; return &valCache[valCount++]; }
   return nullptr;
+}
+
+// An ANALOG report carries raw ADC only; the calibration lives in the app, so
+// the server sends it with the thresholds. Apply the same linear mapping the
+// worker uses on ingest. Returns false when no threshold references the sensor.
+static bool convertForThreshold(uint16_t nodeId, uint8_t sensorId, float raw, float *out) {
+  for (uint8_t ti = 0; ti < thrCount; ti++) {
+    for (uint8_t si = 0; si < thrList[ti].nSens; si++) {
+      const ThrSensor &s = thrList[ti].sens[si];
+      if (s.nodeId != nodeId || s.sensorId != sensorId) continue;
+      if (s.convert && s.aMax > s.aMin) {
+        float clamped = raw < s.aMin ? s.aMin : (raw > s.aMax ? s.aMax : raw);
+        *out = s.vMin + (clamped - s.aMin) * (s.vMax - s.vMin) / (s.aMax - s.aMin);
+      } else {
+        *out = raw;
+      }
+      return true;
+    }
+  }
+  return false;
 }
 
 // MQTT reconnect / serial diagnostics timers.
@@ -154,7 +181,7 @@ void readConfig(JsonObject o, Mesh::ConfigPayload *c) {
 // ── MESH -> SERVER ────────────────────────────────────────────────
 // Called by Mesh::loop() once per message addressed to the gateway.
 void onMeshMessage(const Mesh::Message &m) {
-  StaticJsonDocument<1536> doc;
+  DynamicJsonDocument doc(2048);                           // data + threshold edges (heap)
   doc["apiKey"]   = API_KEY;
   doc["deviceId"] = m.h.src;
   doc["counter"]  = m.h.counter;
@@ -194,12 +221,29 @@ void onMeshMessage(const Mesh::Message &m) {
         if (it.flags & Mesh::RF_VALUE) e["value"]    = it.value / 100.0f;
         if (it.flags & Mesh::RF_RAW)   e["rawValue"] = it.raw;
       }
-      // Evaluate thresholds locally on the gateway.
-      for (uint8_t i = 0; i < (p->count > Mesh::MAX_SENSORS ? Mesh::MAX_SENSORS : p->count); i++) {
-        if (!(p->items[i].flags & Mesh::RF_VALUE)) continue;
-        Val *v = valSlot(m.h.src, p->items[i].id);
-        if (v) { v->value = p->items[i].value / 100.0f; v->at = millis(); v->valid = true; }
+      // Refresh the cached physical value used for threshold evaluation.
+      // ANALOG nodes send raw ADC only; convertForThreshold applies the
+      // calibration carried in the threshold config, so thresholds compare
+      // physical values exactly like the worker does on ingest.
+      for (uint8_t i = 0; i < count; i++) {
+        const Mesh::ReportItem &it = p->items[i];
+        if (it.flags == 0) continue;
+        float phys;
+        bool have = false;
+        if (it.flags & Mesh::RF_VALUE) {
+          phys = it.value / 100.0f;
+          have = true;
+        } else if (it.flags & Mesh::RF_RAW) {
+          have = convertForThreshold(m.h.src, it.id, (float)it.raw, &phys);
+        }
+        if (!have) continue;
+        Val *v = valSlot(m.h.src, it.id);
+        if (v) { v->value = phys; v->at = millis(); v->valid = true; }
       }
+
+      // Evaluate thresholds locally. Edge-triggered: report each transition so
+      // the server can notify, and re-arm when the value returns to normal.
+      JsonArray thr = doc.createNestedArray("thr");
       for (uint8_t ti = 0; ti < thrCount; ti++) {
         Thr &th = thrList[ti];
         if (!th.used || th.nSens == 0) continue;
@@ -224,6 +268,15 @@ void onMeshMessage(const Mesh::Message &m) {
         int8_t dir = below ? 0 : 1;
         if (dir == th.lastDir) continue;                       // already acted on this edge
         th.lastDir = dir;
+
+        // Tell the server which threshold fired and at what value.
+        if (th.id[0]) {
+          JsonObject ev = thr.createNestedObject();
+          ev["id"]    = th.id;
+          ev["dir"]   = (uint8_t)dir;                          // 0 = min, 1 = max
+          ev["value"] = res;
+        }
+
         bool state = below ? th.minAction : th.maxAction;
         for (uint8_t ai = 0; ai < th.nAct; ai++) {
           Mesh::CommandPayload cp;
@@ -268,7 +321,7 @@ void onMeshMessage(const Mesh::Message &m) {
       return;                                              // beacons etc. never reach here
   }
 
-  char buf[1536];
+  char buf[2048];
   size_t len = serializeJson(doc, buf, sizeof(buf));
   bool ok = mqtt.publish(TOPIC_UP, (const uint8_t *)buf, len);
   Serial.printf("[UP] %s -> MQTT %s\n", buf, ok ? "OK" : "FAILED");
@@ -282,7 +335,7 @@ void onMeshMessage(const Mesh::Message &m) {
 //  {"cmd":"config","id":1,"cfg":{"version":2,"intervalSec":10,"sensors":[...]}}
 //  {"cmd":"command","id":1,"actuatorId":2,"cmdId":17,"action":1}
 void onMqtt(char *topic, byte *payload, unsigned int length) {
-  StaticJsonDocument<6144> doc;                            // thresholds for a whole field
+  DynamicJsonDocument doc(8192);                           // thresholds for a whole field
   if (deserializeJson(doc, payload, length)) { Serial.println("[DOWN] bad JSON"); return; }
 
   const char *cmd = doc["cmd"] | "";
@@ -301,7 +354,11 @@ void onMqtt(char *topic, byte *payload, unsigned int length) {
     Mesh::setBeacon(maxHops, pairingOpen);
     Serial.printf("[DOWN] pairing window %s\n", pairingOpen ? "OPEN" : "closed");
 
-  } else if (id == Mesh::GATEWAY_ID || id == Mesh::BROADCAST_ID) {
+  } else if (
+      (!strcmp(cmd, "pair_ok") || !strcmp(cmd, "config") || !strcmp(cmd, "command")) &&
+      (id == Mesh::GATEWAY_ID || id == Mesh::BROADCAST_ID)) {
+    // Only node-addressed downlinks are refused. Field-wide commands such as
+    // "thresholds" carry no id (so it defaults to 0 = GATEWAY_ID) and must pass.
     Serial.println("[DOWN] refused: downlinks must target a node ID");
     return;
 
@@ -335,9 +392,19 @@ void onMqtt(char *topic, byte *payload, unsigned int length) {
       if (thrCount >= MAX_THR) break;
       JsonObject t = v.as<JsonObject>();
       Thr &th = thrList[thrCount++];
+      // Preserve the edge state when the same threshold is re-sent (retained
+      // message on MQTT reconnect), so an unchanged alarm does not re-fire.
+      int8_t keepDir = th.lastDir;
+      char   keepId[sizeof(th.id)];
+      strncpy(keepId, th.id, sizeof(keepId) - 1);
+      keepId[sizeof(keepId) - 1] = 0;
       memset(&th, 0, sizeof(th));
       th.used = true;
       th.lastDir = -1;
+      // DB id echoed back with each fired edge so the server can notify.
+      strncpy(th.id, t["id"] | "", sizeof(th.id) - 1);
+      th.id[sizeof(th.id) - 1] = 0;
+      if (keepId[0] && !strcmp(keepId, th.id)) th.lastDir = keepDir;
       th.divisor = t["divisor"] | 1.0f;
       if (th.divisor == 0) th.divisor = 1;
       const char *agg = t["aggregation"] | "NONE";
@@ -353,8 +420,15 @@ void onMqtt(char *topic, byte *payload, unsigned int length) {
       for (JsonVariant sv : t["sensors"].as<JsonArray>()) {
         if (th.nSens >= MAX_THR_SENSORS) break;
         JsonObject s = sv.as<JsonObject>();
-        th.sens[th.nSens].nodeId = s["nodeId"] | 0;
-        th.sens[th.nSens].sensorId = s["sensorId"] | 0;
+        ThrSensor &ts = th.sens[th.nSens];
+        ts.nodeId   = s["nodeId"]   | 0;
+        ts.sensorId = s["sensorId"] | 0;
+        // Analog calibration, used to turn a raw ADC report into a physical value.
+        ts.convert  = s["convert"]  | false;
+        ts.aMin     = s["aMin"]     | 0.0f;
+        ts.aMax     = s["aMax"]     | 0.0f;
+        ts.vMin     = s["vMin"]     | 0.0f;
+        ts.vMax     = s["vMax"]     | 0.0f;
         th.nSens++;
       }
       for (JsonVariant av : t["actuators"].as<JsonArray>()) {
@@ -420,7 +494,7 @@ void setup() {
 
   // 3) MQTT: reports carry every sensor of a node, and the server may push a
   //    field-wide threshold set, so leave room in both directions.
-  mqtt.setBufferSize(6144);
+  mqtt.setBufferSize(8192);
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
   mqtt.setCallback(onMqtt);
 }

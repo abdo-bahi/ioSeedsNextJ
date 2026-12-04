@@ -429,6 +429,8 @@ data:
       minHint:     "Ex: humidité < 30% → ouvrir la vanne"
       maxHint:     "Ex: température < 0°C → fermer la vanne (antigel)"
       isActive:    "Seuil actif"
+      notify:      "Notifier au déclenchement"
+      notifyHint:  "Envoyer une notification quand ce seuil est atteint"
   calibration:
     title:         "↓ Calibration analogique"
     subtitle:      "Conversion analogique"

@@ -8,27 +8,35 @@ and the **identity of each radio node**.
 The worker parses untrusted MQTT payloads, so it must not hold the application
 role (which can read sessions, users and audit logs).
 
-1. Create the role and its grants **once**, as the database owner:
+1. Set `WORKER_DB_USER` (default `ioseeds_worker`) and `WORKER_DB_PASSWORD`
+   in `.env`, then create the role and its grants:
 
    ```powershell
-   psql "$env:DATABASE_URL" -v worker_password="'change-me'" `
-     -f docker/postgres/worker-role.sql
+   docker compose up -d db-worker-init
    ```
 
-   The script is idempotent. It grants:
-   - `SELECT` on device metadata + notification tables;
+   The `db-worker-init` compose service waits for Postgres to be healthy and runs
+   `docker/postgres/worker-role.sql`; it exits once the grants are applied and is
+   safe to re-run. On a brand-new database, run the Prisma migrations first, then
+   re-run `docker compose up -d db-worker-init` (the grant script needs the tables
+   to exist). The script is idempotent. It grants:
+   - `SELECT` on device metadata + notification tables (including `Threshold`,
+     which the worker reads to decide whether a fired edge notifies);
    - `SELECT (id, email)` only on `"user"`;
    - `INSERT` on telemetry / connectivity / notification tables;
    - `UPDATE` on an explicit column list per table;
-   - nothing on `AuditLog`, `session`, `account`, `verification`, `Threshold`.
+   - nothing on `AuditLog`, `session`, `account`, `verification`.
 
 2. Point the worker at it (store the password outside git):
 
    ```
-   WORKER_DATABASE_URL="postgresql://ioseeds_worker:change-me@localhost:5432/<db>?schema=public"
+   WORKER_DB_USER=ioseeds_worker
+   WORKER_DB_PASSWORD=change-me
    ```
 
-   The worker logs a warning and falls back to `DATABASE_URL` while this is unset.
+   The worker derives `WORKER_DATABASE_URL` from `DATABASE_URL` + these values.
+   Set `WORKER_DATABASE_URL` explicitly to override. While both are unset, the
+   worker logs a warning and falls back to `DATABASE_URL`.
 
 3. Network exposure: Postgres is now published on `127.0.0.1:5432` only. MQTT
    stays on the LAN because the gateways connect to it — put it behind a firewall
