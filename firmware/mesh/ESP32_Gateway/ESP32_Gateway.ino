@@ -16,31 +16,89 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include <IoSeedsMesh.h>
 #include <mbedtls/base64.h>
+#include <mbedtls/gcm.h>
+#include <mbedtls/md.h>
+#include <time.h>
+#include <sys/time.h>
 
-// ── Wi-Fi / MQTT ──────────────────────────────────────────────────
-const char* WIFI_SSID     = "IdoomFibre_Bh";
-const char* WIFI_PASSWORD = "tMtkKH96";
-const char* MQTT_BROKER   = "192.168.100.35";
-const int   MQTT_PORT     = 28883;
-const char* MQTT_USER     = "admin";
-const char* MQTT_PASS     = "ioseeds2026";
-const char* MQTT_CLIENT   = "ioseeds-gateway";
+// ── Compiled bootstrap defaults ───────────────────────────────────
+// Used only until the first encrypted meta config arrives. The app then pushes
+// Wi-Fi + broker settings, which are stored in NVS and override these values.
+// The API key is the only secret that must stay in the sketch.
+const char* WIFI_SSID_DEFAULT     = "IdoomFibre_Bh";
+const char* WIFI_PASSWORD_DEFAULT = "tMtkKH96";
+const char* MQTT_HOST_DEFAULT     = "192.168.100.35";
+const uint16_t MQTT_PORT_DEFAULT  = 8883;   // MQTTS (TLS) listener
+const char* MQTT_USER_DEFAULT     = "admin";
+const char* MQTT_PASS_DEFAULT     = "ioseeds2026";
+const char* FARM_ID_DEFAULT       = "cmuzxl6ym0012u8bi1wb492yk";
+const char* FIELD_ID_DEFAULT      = "cmuzxl6yx0013u8bi9qfvg25u";
 
-const char* FARM_ID  = "cmuzxl6ym0012u8bi1wb492yk";
-const char* FIELD_ID = "cmuzxl6yx0013u8bi9qfvg25u";
+// ── Runtime config (NVS-backed) ───────────────────────────────────
+char     wifiSsid[33];
+char     wifiPass[65];
+char     mqttHost[64];
+uint16_t mqttPort = MQTT_PORT_DEFAULT;
+char     mqttUser[33];
+char     mqttPass[65];
+char     farmId[40];
+char     fieldId[40];
+char     mqttClientId[32];
+uint32_t metaVersion = 0;
+
+// Private CA that signed the broker certificate. Paste the contents of
+// docker/certs/ca.crt between the BEGIN/END lines. The gateway pins this CA,
+// so the broker certificate does not need a public CA. While the placeholder
+// is still present the TLS handshake fails: that is expected until you paste
+// the real certificate.
+static const char MQTT_CA_CERT[] PROGMEM = R"EOF(
+-----BEGIN CERTIFICATE-----
+PASTE docker/certs/ca.crt CONTENTS HERE
+-----END CERTIFICATE-----
+)EOF";
+
+// NTP servers used to get a valid clock before the TLS handshake.
+const char* NTP_SERVER_1 = "pool.ntp.org";
+const char* NTP_SERVER_2 = "time.google.com";
 
 // The gateway's OWN API key (printed once by the app for this MCU). It authenticates
 // the MQTT session and signs the gateway's beacons. Each node has its own key and
 // signs its own frames; the gateway only forwards those tags untouched.
 const char* API_KEY  = "PASTE_THE_GATEWAY_MCUS_API_KEY_HERE";
 
-char TOPIC_UP[96], TOPIC_DOWN[96];
+char TOPIC_UP[128], TOPIC_DOWN[128];
 
-WiFiClient   wifiClient;
+// ── Encrypted meta config state ───────────────────────────────────
+// The MQTT callback only decrypts and queues; the loop applies, because changing
+// Wi-Fi/MQTT inside the callback would be unsafe.
+bool     metaPending    = false;
+uint32_t pendingVersion = 0;
+char     pendingSsid[33];
+char     pendingPass[65];
+char     pendingHost[64];
+uint16_t pendingPort    = MQTT_PORT_DEFAULT;
+char     pendingUser[33];
+char     pendingPassMqtt[65];
+char     pendingFarm[40];
+char     pendingField[40];
+
+// Trial/rollback: if the new settings cannot reconnect within this window, the
+// previous settings are restored automatically. `metaBackup` is also written to
+// NVS so a power loss mid-trial still rolls back on the next boot.
+#define META_TRIAL_MS 60000UL
+#define NVS_NAMESPACE "ioseeds"
+bool   metaTrial      = false;
+uint32_t metaTrialStart = 0;
+String metaBackup;
+
+
+WiFiClientSecure wifiClient;
 PubSubClient mqtt(wifiClient);
 
 // Network settings announced to the nodes in the beacon (changed by the server).
@@ -327,6 +385,291 @@ void onMeshMessage(const Mesh::Message &m) {
   Serial.printf("[UP] %s -> MQTT %s\n", buf, ok ? "OK" : "FAILED");
 }
 
+// ── Persistent meta config (NVS) ──────────────────────────────────
+uint32_t metaFailVersion = 0;   // set after a rollback; ACKed once MQTT is back
+
+static void buildTopics() {
+  snprintf(TOPIC_UP,   sizeof(TOPIC_UP),   "irrigation/%s/%s/mesh/up",   farmId, fieldId);
+  snprintf(TOPIC_DOWN, sizeof(TOPIC_DOWN), "irrigation/%s/%s/mesh/down", farmId, fieldId);
+}
+
+static String snapshotJson() {
+  StaticJsonDocument<1024> d;
+  d["ssid"]  = wifiSsid;
+  d["pass"]  = wifiPass;
+  d["mhost"] = mqttHost;
+  d["mport"] = mqttPort;
+  d["muser"] = mqttUser;
+  d["mpass"] = mqttPass;
+  d["farm"]  = farmId;
+  d["field"] = fieldId;
+  d["ver"]   = metaVersion;
+  String out;
+  serializeJson(d, out);
+  return out;
+}
+
+static bool restoreSnapshot(const String &json) {
+  StaticJsonDocument<1024> d;
+  if (deserializeJson(d, json)) return false;
+  strlcpy(wifiSsid, d["ssid"]  | WIFI_SSID_DEFAULT,     sizeof(wifiSsid));
+  strlcpy(wifiPass, d["pass"]  | WIFI_PASSWORD_DEFAULT, sizeof(wifiPass));
+  strlcpy(mqttHost, d["mhost"] | MQTT_HOST_DEFAULT,     sizeof(mqttHost));
+  mqttPort = d["mport"] | MQTT_PORT_DEFAULT;
+  strlcpy(mqttUser, d["muser"] | MQTT_USER_DEFAULT,     sizeof(mqttUser));
+  strlcpy(mqttPass, d["mpass"] | MQTT_PASS_DEFAULT,     sizeof(mqttPass));
+  strlcpy(farmId,   d["farm"]  | FARM_ID_DEFAULT,       sizeof(farmId));
+  strlcpy(fieldId,  d["field"] | FIELD_ID_DEFAULT,      sizeof(fieldId));
+  metaVersion = d["ver"] | 0;
+  buildTopics();
+  return true;
+}
+
+static void saveMeta() {
+  Preferences p;
+  if (!p.begin(NVS_NAMESPACE, false)) return;
+  p.putString("ssid",  wifiSsid);
+  p.putString("pass",  wifiPass);
+  p.putString("mhost", mqttHost);
+  p.putUShort("mport", mqttPort);
+  p.putString("muser", mqttUser);
+  p.putString("mpass", mqttPass);
+  p.putString("farm",  farmId);
+  p.putString("field", fieldId);
+  p.putUInt("metav",   metaVersion);
+  p.end();
+}
+
+static void loadMeta() {
+  strlcpy(wifiSsid, WIFI_SSID_DEFAULT,     sizeof(wifiSsid));
+  strlcpy(wifiPass, WIFI_PASSWORD_DEFAULT, sizeof(wifiPass));
+  strlcpy(mqttHost, MQTT_HOST_DEFAULT,     sizeof(mqttHost));
+  mqttPort = MQTT_PORT_DEFAULT;
+  strlcpy(mqttUser, MQTT_USER_DEFAULT,     sizeof(mqttUser));
+  strlcpy(mqttPass, MQTT_PASS_DEFAULT,     sizeof(mqttPass));
+  strlcpy(farmId,   FARM_ID_DEFAULT,       sizeof(farmId));
+  strlcpy(fieldId,  FIELD_ID_DEFAULT,      sizeof(fieldId));
+  metaVersion = 0;
+
+  Preferences p;
+  if (!p.begin(NVS_NAMESPACE, true)) { buildTopics(); return; }
+
+  // A pending "old" snapshot means a trial was interrupted by a reset: the new
+  // settings were never confirmed, so revert before joining Wi-Fi.
+  String old = p.getString("old", "");
+  if (old.length()) {
+    p.end();
+    restoreSnapshot(old);
+    saveMeta();
+    Preferences q;
+    if (q.begin(NVS_NAMESPACE, false)) { q.remove("old"); q.end(); }
+    Serial.println("[META] reverted an interrupted trial from NVS");
+    return;
+  }
+
+  strlcpy(wifiSsid, p.getString("ssid",  WIFI_SSID_DEFAULT).c_str(),     sizeof(wifiSsid));
+  strlcpy(wifiPass, p.getString("pass",  WIFI_PASSWORD_DEFAULT).c_str(), sizeof(wifiPass));
+  strlcpy(mqttHost, p.getString("mhost", MQTT_HOST_DEFAULT).c_str(),     sizeof(mqttHost));
+  mqttPort = p.getUShort("mport", MQTT_PORT_DEFAULT);
+  strlcpy(mqttUser, p.getString("muser", MQTT_USER_DEFAULT).c_str(),     sizeof(mqttUser));
+  strlcpy(mqttPass, p.getString("mpass", MQTT_PASS_DEFAULT).c_str(),     sizeof(mqttPass));
+  strlcpy(farmId,   p.getString("farm",  FARM_ID_DEFAULT).c_str(),       sizeof(farmId));
+  strlcpy(fieldId,  p.getString("field", FIELD_ID_DEFAULT).c_str(),      sizeof(fieldId));
+  metaVersion = p.getUInt("metav", 0);
+  p.end();
+  buildTopics();
+}
+
+// ── Encrypted meta config (AES-256-GCM) ───────────────────────────
+// key = HKDF-SHA256(ikm = SHA256(API_KEY), salt, info, 32)
+// AAD = "ioseeds-meta-v1:<version>"   ciphertext||tag are concatenated.
+static bool hmacSha256(const uint8_t* key, size_t keyLen,
+                       const uint8_t* data, size_t dataLen,
+                       uint8_t out[32]) {
+  const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!md) return false;
+  return mbedtls_md_hmac(md, key, keyLen, data, dataLen, out) == 0;
+}
+
+// HKDF-SHA256 (RFC 5869). The output is one hash block (32 bytes), so this is
+// extract + a single expand block: no mbedtls_hkdf dependency needed.
+static bool deriveMetaKey(uint8_t out[32]) {
+  const unsigned char salt[] = "ioseeds-meta-salt";
+  const unsigned char info[] = "ioseeds-config-v1";
+  const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!md) return false;
+
+  uint8_t ikm[32];
+  if (mbedtls_md(md, (const unsigned char*)API_KEY, strlen(API_KEY), ikm) != 0)
+    return false;
+
+  uint8_t prk[32];
+  if (!hmacSha256(salt, sizeof(salt) - 1, ikm, sizeof(ikm), prk)) return false;
+
+  uint8_t block[sizeof(info) + 1];          // info || 0x01
+  memcpy(block, info, sizeof(info) - 1);
+  block[sizeof(info) - 1] = 0x01;
+  return hmacSha256(prk, sizeof(prk), block, sizeof(block), out);
+}
+
+static bool b64decode(const char* in, uint8_t* out, size_t cap, size_t* outLen) {
+  if (!in || !in[0]) return false;
+  size_t olen = 0;
+  if (mbedtls_base64_decode(out, cap, &olen,
+                            (const unsigned char*)in, strlen(in)) != 0) return false;
+  *outLen = olen;
+  return true;
+}
+
+static bool decryptMeta(const char* nonceB64, const char* dataB64,
+                        uint32_t version, String &plain) {
+  uint8_t nonce[16];
+  size_t  nonceLen = 0;
+  if (!b64decode(nonceB64, nonce, sizeof(nonce), &nonceLen) || nonceLen != 12)
+    return false;
+
+  uint8_t buf[1024];
+  size_t  bufLen = 0;
+  if (!b64decode(dataB64, buf, sizeof(buf), &bufLen) || bufLen < 16)
+    return false;
+  size_t ctLen = bufLen - 16;
+
+  uint8_t key[32];
+  if (!deriveMetaKey(key)) return false;
+
+  char aad[32];
+  int aadLen = snprintf(aad, sizeof(aad), "ioseeds-meta-v1:%u", (unsigned)version);
+
+  uint8_t out[1024];
+  mbedtls_gcm_context gcm;
+  mbedtls_gcm_init(&gcm);
+  bool ok = false;
+  if (mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 256) == 0) {
+    int rc = mbedtls_gcm_auth_decrypt(
+        &gcm, ctLen,
+        nonce, nonceLen,
+        (const unsigned char*)aad, (size_t)aadLen,
+        buf + ctLen, 16,
+        buf, out);
+    if (rc == 0) {
+      plain = String((const char*)out, ctLen);
+      ok = true;
+    }
+  }
+  mbedtls_gcm_free(&gcm);
+  return ok;
+}
+
+static void queueMeta(JsonObject doc) {
+  uint32_t v = doc["v"] | 0;
+  if (v == 0) { Serial.println("[META] missing version"); return; }
+  if (v <= metaVersion) {
+    Serial.printf("[META] ignoring stale v%u (have v%u)\n",
+                  (unsigned)v, (unsigned)metaVersion);
+    return;
+  }
+
+  String plain;
+  if (!decryptMeta(doc["nonce"] | "", doc["data"] | "", v, plain)) {
+    Serial.println("[META] decrypt failed (wrong key or tampered payload)");
+    return;
+  }
+
+  StaticJsonDocument<1024> m;
+  if (deserializeJson(m, plain)) {
+    Serial.println("[META] decrypted JSON is malformed");
+    return;
+  }
+  const char* ssid = m["wifiSsid"] | "";
+  if (!ssid[0]) { Serial.println("[META] empty wifiSsid"); return; }
+
+  strlcpy(pendingSsid,     ssid,                              sizeof(pendingSsid));
+  strlcpy(pendingPass,     m["wifiPassword"] | "",            sizeof(pendingPass));
+  strlcpy(pendingHost,     m["mqttHost"] | MQTT_HOST_DEFAULT, sizeof(pendingHost));
+  pendingPort = m["mqttPort"] | MQTT_PORT_DEFAULT;
+  strlcpy(pendingUser,     m["mqttUser"] | "",                sizeof(pendingUser));
+  strlcpy(pendingPassMqtt, m["mqttPassword"] | "",            sizeof(pendingPassMqtt));
+  strlcpy(pendingFarm,     m["farmId"]  | (const char*)farmId,  sizeof(pendingFarm));
+  strlcpy(pendingField,    m["fieldId"] | (const char*)fieldId, sizeof(pendingField));
+  pendingVersion = v;
+  metaPending = true;
+  Serial.printf("[META] v%u decrypted; queued for apply\n", (unsigned)v);
+}
+
+static void publishMetaAck(uint32_t v, bool ok) {
+  if (!mqtt.connected()) return;
+  StaticJsonDocument<160> a;
+  a["type"]    = "meta_ack";
+  a["apiKey"]  = API_KEY;
+  a["version"] = v;
+  a["ok"]      = ok;
+  char buf[192];
+  size_t n = serializeJson(a, buf, sizeof(buf));
+  mqtt.publish(TOPIC_UP, (const uint8_t*)buf, n);
+}
+
+static void applyPendingMeta() {
+  metaPending = false;
+
+  // Save the current settings so a failed trial (or a power cut) can revert.
+  metaBackup = snapshotJson();
+  Preferences p;
+  if (p.begin(NVS_NAMESPACE, false)) { p.putString("old", metaBackup); p.end(); }
+
+  strlcpy(wifiSsid, pendingSsid,          sizeof(wifiSsid));
+  strlcpy(wifiPass, pendingPass,          sizeof(wifiPass));
+  strlcpy(mqttHost, pendingHost,          sizeof(mqttHost));
+  mqttPort = pendingPort;
+  strlcpy(mqttUser, pendingUser,          sizeof(mqttUser));
+  strlcpy(mqttPass, pendingPassMqtt,      sizeof(mqttPass));
+  strlcpy(farmId,   pendingFarm,          sizeof(farmId));
+  strlcpy(fieldId,  pendingField,         sizeof(fieldId));
+  metaVersion = pendingVersion;
+  buildTopics();
+  saveMeta();
+
+  mqtt.disconnect();
+  mqtt.setServer(mqttHost, mqttPort);
+  WiFi.disconnect(true, false);
+  WiFi.begin(wifiSsid, wifiPass);
+
+  metaTrial = true;
+  metaTrialStart = millis();
+  Serial.printf("[META] applying v%u; trial started (%lus)\n",
+                (unsigned)metaVersion, (unsigned long)(META_TRIAL_MS / 1000));
+}
+
+static void revertMeta() {
+  Serial.println("[META] trial failed: restoring previous settings");
+  if (restoreSnapshot(metaBackup)) {
+    saveMeta();
+    Preferences p;
+    if (p.begin(NVS_NAMESPACE, false)) { p.remove("old"); p.end(); }
+
+    mqtt.disconnect();
+    mqtt.setServer(mqttHost, mqttPort);
+    WiFi.disconnect(true, false);
+    WiFi.begin(wifiSsid, wifiPass);
+  }
+  metaFailVersion = pendingVersion;   // ACK the failure once MQTT is back
+  metaTrial = false;
+}
+
+static void commitMeta() {
+  metaTrial = false;
+  Preferences p;
+  if (p.begin(NVS_NAMESPACE, false)) { p.remove("old"); p.end(); }
+  Serial.printf("[META] v%u confirmed\n", (unsigned)metaVersion);
+  publishMetaAck(metaVersion, true);
+}
+
+static void metaLoop(uint32_t now) {
+  if (metaPending && !metaTrial) applyPendingMeta();
+  if (!metaTrial) return;
+  if (mqtt.connected()) { commitMeta(); return; }
+  if ((uint32_t)(now - metaTrialStart) >= META_TRIAL_MS) revertMeta();
+}
+
 // ── SERVER -> MESH ────────────────────────────────────────────────
 // Examples (topic .../mesh/down):
 //  {"cmd":"network","maxHops":4}
@@ -442,6 +785,11 @@ void onMqtt(char *topic, byte *payload, unsigned int length) {
     }
     Serial.printf("[DOWN] thresholds: %u loaded\n", thrCount);
 
+  } else if (!strcmp(cmd, "meta")) {
+    // Encrypted Wi-Fi/broker config. Only decrypt + queue here; the loop applies
+    // it so Wi-Fi/MQTT are not torn down inside the MQTT callback.
+    queueMeta(doc.as<JsonObject>());
+
   } else {
     Serial.printf("[DOWN] unknown cmd '%s'\n", cmd);
   }
@@ -454,38 +802,112 @@ void ensureWifi(uint32_t now) {
   if ((int32_t)(now - nextTry) < 0) return;               // retry every 5 s, never block
   nextTry = now + 5000;
   Serial.println("[WIFI] lost, reconnecting");
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.begin(wifiSsid, wifiPass);
 }
 
 void ensureMqtt(uint32_t now) {
   if (mqtt.connected() || (int32_t)(now - nextMqttTry) < 0) return;
   nextMqttTry = now + 5000;
   Serial.print("[MQTT] connecting... ");
-  if (mqtt.connect(MQTT_CLIENT, MQTT_USER, MQTT_PASS)) {
+  if (mqtt.connect(mqttClientId, mqttUser, mqttPass)) {
     Serial.println("connected");
     mqtt.subscribe(TOPIC_DOWN, 1);
     // Re-announce the current settings in case the server changed them while we were away.
     Mesh::setBeacon(maxHops, pairingOpen);
+    // If a meta trial rolled back while offline, tell the server now.
+    if (metaFailVersion) {
+      publishMetaAck(metaFailVersion, false);
+      metaFailVersion = 0;
+    }
   } else {
     Serial.printf("failed rc=%d\n", mqtt.state());
   }
 }
 
+// ── Clock (TLS needs a plausible date) ───────────────────────────
+// Parse __DATE__/__TIME__ ("Dec  5 2026" / "14:03:22") into a Unix timestamp
+// interpreted as UTC. Used only when SNTP does not answer, so a gateway on an
+// isolated network can still complete the handshake. Certs must be generated
+// before the firmware is built if you rely on this fallback.
+static bool isLeapYear(int y) {
+  return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+
+static time_t compileTimeEpoch() {
+  static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  static const int  mdays[]  = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+  const char* d = __DATE__;
+  const char* t = __TIME__;
+
+  int month = 1;
+  for (int i = 0; i < 12; i++) {
+    if (strncmp(d, months + i * 3, 3) == 0) { month = i + 1; break; }
+  }
+  int day  = atoi(d + 4);
+  int year = atoi(d + 7);
+  int hh   = atoi(t);
+  int mm   = atoi(t + 3);
+  int ss   = atoi(t + 6);
+
+  int64_t days = 0;
+  for (int y = 1970; y < year; y++) days += isLeapYear(y) ? 366 : 365;
+  days += mdays[month - 1];
+  if (month > 2 && isLeapYear(year)) days += 1;
+  days += day - 1;
+  return (time_t)(days * 86400 + hh * 3600 + mm * 60 + ss);
+}
+
+// Start SNTP and wait briefly. Returns true when the system clock looks valid.
+static bool syncClock() {
+  configTime(0, 0, NTP_SERVER_1, NTP_SERVER_2);
+  uint32_t start = millis();
+  while (time(nullptr) < 1700000000 && millis() - start < 15000) delay(250);
+  if (time(nullptr) >= 1700000000) return true;
+
+  timeval tv;
+  tv.tv_sec  = compileTimeEpoch();
+  tv.tv_usec = 0;
+  settimeofday(&tv, nullptr);
+  return false;
+}
+
 // ── Arduino entry points ──────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
-  snprintf(TOPIC_UP,   sizeof(TOPIC_UP),   "irrigation/%s/%s/mesh/up",   FARM_ID, FIELD_ID);
-  snprintf(TOPIC_DOWN, sizeof(TOPIC_DOWN), "irrigation/%s/%s/mesh/down", FARM_ID, FIELD_ID);
+
+  // Load persisted Wi-Fi/broker config (or the compiled defaults) before the
+  // first join. This also rolls back an interrupted trial.
+  loadMeta();
 
   // 1) Join the router first: the mesh then uses the router's channel.
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.begin(wifiSsid, wifiPass);
   Serial.print("[WIFI] connecting");
   while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
   Serial.println();
   Serial.println("[WIFI] IP " + WiFi.localIP().toString() + "  channel " + String(WiFi.channel()));
   Serial.println("[WIFI] gateway MAC " + WiFi.macAddress());
+
+  // Stable client id per board so two gateways never kick each other off.
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(mqttClientId, sizeof(mqttClientId), "ioseeds-gw-%02X%02X%02X",
+           mac[3], mac[4], mac[5]);
+
+  // TLS needs a valid clock before the handshake. SNTP first, build time if
+  // the network has no time server.
+  bool clockOk = syncClock();
+  time_t nowSec = time(nullptr);
+  struct tm utc;
+  gmtime_r(&nowSec, &utc);
+  Serial.printf("[TIME] %s  (%04d-%02d-%02d %02d:%02d:%02d UTC)\n",
+                clockOk ? "SNTP" : "build-time fallback",
+                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                utc.tm_hour, utc.tm_min, utc.tm_sec);
+  if (!clockOk) {
+    Serial.println("[TIME] warning: SNTP failed; if the broker cert is newer than this build the handshake will fail");
+  }
 
   // 2) Start the mesh as the gateway. It consumes broadcasts for ID 0 and sends beacons.
   Mesh::setDeviceKey(API_KEY);
@@ -494,14 +916,17 @@ void setup() {
 
   // 3) MQTT: reports carry every sensor of a node, and the server may push a
   //    field-wide threshold set, so leave room in both directions.
+  wifiClient.setCACert(MQTT_CA_CERT);   // pin the private CA
+  wifiClient.setHandshakeTimeout(10);   // seconds; keep the mesh from stalling long
   mqtt.setBufferSize(8192);
-  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  mqtt.setServer(mqttHost, mqttPort);
   mqtt.setCallback(onMqtt);
 }
 
 void loop() {
   uint32_t now = millis();
 
+  metaLoop(now);                                           // apply/commit/rollback meta config
   ensureWifi(now);
   ensureMqtt(now);
   mqtt.loop();

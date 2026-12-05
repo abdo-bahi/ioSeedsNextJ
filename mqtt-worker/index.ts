@@ -571,6 +571,12 @@ client.on("message", async (topic, payload) => {
     // parts[3] is "mesh", not an MCU id, so they need their own branch.
     // Shape + ranges are validated there before anything touches the DB.
     if (parts[3] === "mesh" && parts[4] === "up") {
+      // Gateway meta acknowledgement: a plain status, authenticated with the
+      // gateway's own API key, not a mesh frame.
+      if ((data as { type?: unknown })?.type === "meta_ack") {
+        await handleGatewayMetaAck(fieldId, data);
+        return;
+      }
       await handleMeshUp(fieldId, data);
       return;
     }
@@ -829,6 +835,37 @@ async function handleAck(mcu: MCU, data: MQTTData) {
 }
 
 // ── 5. Mesh frames (gateway → server) ──────────────────────────────
+// The gateway confirms it applied an encrypted meta config. This is a plain
+// status (not a mesh frame): it is authenticated with the gateway's API key.
+async function handleGatewayMetaAck(fieldId: string, data: unknown) {
+  const d = (data ?? {}) as { apiKey?: unknown; version?: unknown; ok?: unknown };
+  const apiKey = typeof d.apiKey === "string" ? d.apiKey : "";
+  const version = Number(d.version);
+  if (!Number.isInteger(version) || version < 0) return;
+
+  const gateway = await findGatewayMCU(fieldId);
+  if (!gateway || !hashEquals(apiKey, gateway.apiKeyHash)) {
+    console.warn(`⚠️  meta_ack rejected — not the gateway of field=${fieldId}`);
+    return;
+  }
+  if (d.ok === false) {
+    console.warn(`⚠️  Gateway ${fieldId} could not apply meta v${version}`);
+    return;
+  }
+
+  await prisma.mCU.updateMany({
+    where: {
+      id: gateway.id,
+      OR: [
+        { reportedMetaVersion: null },
+        { reportedMetaVersion: { lt: version } },
+      ],
+    },
+    data: { reportedMetaVersion: version },
+  });
+  console.log(`✅ Gateway ${fieldId} applied meta v${version}`);
+}
+
 // The gateway publishes one JSON object per mesh message on .../mesh/up.
 // Envelope: apiKey (gateway's own key), deviceId (source mesh id), counter, hops,
 // ttl, type, hdr/auth/raw (the signed bytes the source node produced).

@@ -22,6 +22,7 @@ import {
   EyeOff,
   RefreshCw,
   Wifi,
+  Upload,
 } from "lucide-react";
 import { t, formatRelative, type I18nKey } from "@/i18n";
 import { usePermissions } from "@/hooks/use-permissions";
@@ -37,6 +38,8 @@ type McuForm = {
   isGateway: boolean;
   maxHops: string;
   reportIntervalSec: string;
+  wifiSsid: string;
+  wifiPassword: string;
   autoControlledIrrigation: boolean;
   isActive: boolean;
   fk_irrigationField: string;
@@ -50,6 +53,8 @@ const emptyForm: McuForm = {
   isGateway: false,
   maxHops: "4",
   reportIntervalSec: "10",
+  wifiSsid: "",
+  wifiPassword: "",
   autoControlledIrrigation: true,
   isActive: true,
   fk_irrigationField: "",
@@ -368,6 +373,49 @@ function McuModal({
             </div>
           )}
 
+          {/* ── Gateway network (pushed encrypted, not stored in the sketch) ── */}
+          {form.isGateway && (
+            <div className="flex flex-col gap-3 p-3 rounded-lg border border-border bg-canvas/50">
+              <p className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
+                {t("data.mcus.form.network")}
+              </p>
+              <div className="flex flex-col gap-1.5">
+                <Label className="text-[12px] text-muted-foreground">
+                  {t("data.mcus.form.wifiSsid")}
+                </Label>
+                <Input
+                  value={form.wifiSsid}
+                  onChange={(e) => set("wifiSsid", e.target.value)}
+                  placeholder={t("data.mcus.form.wifiSsidPlaceholder")}
+                  className="border-border focus-visible:ring-primary"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label className="text-[12px] text-muted-foreground">
+                  {t("data.mcus.form.wifiPassword")}
+                </Label>
+                <Input
+                  type="password"
+                  value={form.wifiPassword}
+                  onChange={(e) => set("wifiPassword", e.target.value)}
+                  placeholder={
+                    initial
+                      ? t("data.mcus.form.wifiPasswordKeep")
+                      : t("data.mcus.form.wifiPasswordPlaceholder")
+                  }
+                  autoComplete="new-password"
+                  className="border-border focus-visible:ring-primary"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  {t("data.mcus.form.wifiPasswordHint")}
+                </p>
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                {t("data.mcus.form.mqttEnvHint")}
+              </p>
+            </div>
+          )}
+
           <div className="flex flex-col gap-1.5">
             <Label className="text-[12px] text-muted-foreground">
               {t("data.mcus.form.interval")}
@@ -457,6 +505,10 @@ export function MCUsTable({
   const [confirmRegenTarget, setConfirmRegenTarget] = useState<string | null>(
     null
   );
+  // Gateway whose encrypted meta config is about to be pushed.
+  const [confirmMetaTarget, setConfirmMetaTarget] = useState<string | null>(
+    null
+  );
   // Shown above the table after a pairing window is opened.
   const [pairingInfo, setPairingInfo] = useState<{
     expiresAt: string;
@@ -513,13 +565,22 @@ export function MCUsTable({
   });
   const regenerateKey = trpc.mcu.regenerateApiKey.useMutation({
     onSuccess: (data, variables) => {
-      const mcu = mcus?.find((m: any) => m.id === variables.id);
+      const mcu = mcus?.find((m) => m.id === variables.id);
       setConfirmRegenTarget(null);
       setApiKeyModal({
         mcuName: mcu?.name ?? "MCU",
         apiKey: data.apiKey,
       });
       setShowGeneratedKey(false);
+    },
+  });
+
+  // Encrypt the stored Wi-Fi + env broker settings and publish them to the
+  // gateway. The gateway applies them with a trial/rollback window.
+  const pushMeta = trpc.mcu.pushGatewayMeta.useMutation({
+    onSuccess: () => {
+      invalidate();
+      setConfirmMetaTarget(null);
     },
   });
 
@@ -538,6 +599,12 @@ export function MCUsTable({
       isGateway: form.isGateway,
       maxHops: Number(form.maxHops) || 4,
       reportIntervalSec: Number(form.reportIntervalSec) || 10,
+      wifiSsid:
+        form.isGateway && form.wifiSsid.trim()
+          ? form.wifiSsid.trim()
+          : undefined,
+      wifiPassword:
+        form.isGateway && form.wifiPassword ? form.wifiPassword : undefined,
     });
   }
 
@@ -557,10 +624,16 @@ export function MCUsTable({
       ...(!form.isGateway && form.meshId.trim()
         ? { meshId: Number(form.meshId) }
         : {}),
+      ...(form.isGateway && form.wifiSsid.trim()
+        ? { wifiSsid: form.wifiSsid.trim() }
+        : {}),
+      ...(form.isGateway && form.wifiPassword
+        ? { wifiPassword: form.wifiPassword }
+        : {}),
     });
   }
 
-  const editMcu = mcus?.find((m: any) => m.id === editTarget);
+  const editMcu = mcus?.find((m) => m.id === editTarget);
 
   return (
     <div className="bg-card border border-border rounded-xl overflow-hidden">
@@ -644,7 +717,7 @@ export function MCUsTable({
               ))}
 
             {!isLoading &&
-              mcus?.map((mcu: any) => (
+              mcus?.map((mcu) => (
                 <tr
                   key={mcu.id}
                   className="border-b border-[#F0F7F3] hover:bg-canvas transition-colors"
@@ -662,9 +735,22 @@ export function MCUsTable({
                   {/* Mesh ID + config sync */}
                   <td className="px-4 py-3.5">
                     {mcu.isGateway ? (
-                      <Badge className="bg-[#E6F7ED] text-[#2D8653] text-[10px]">
-                        GW
-                      </Badge>
+                      <div className="flex items-center gap-1.5">
+                        <Badge className="bg-[#E6F7ED] text-[#2D8653] text-[10px]">
+                          GW
+                        </Badge>
+                        <span
+                          className={`inline-block h-2 w-2 rounded-full ${
+                            mcu.reportedMetaVersion != null &&
+                            mcu.reportedMetaVersion >= mcu.metaVersion
+                              ? "bg-[#4CAF7D]"
+                              : "bg-[#E0A800]"
+                          }`}
+                          title={`meta v${mcu.metaVersion} / ${
+                            mcu.reportedMetaVersion ?? "—"
+                          }`}
+                        />
+                      </div>
                     ) : mcu.meshId != null ? (
                       <div className="flex items-center gap-1.5">
                         <span className="font-mono text-[12px] text-foreground">
@@ -724,6 +810,15 @@ export function MCUsTable({
                   {/* Actions */}
                   <td className="px-4 py-3.5">
                     <div className="flex items-center gap-1.5">
+                      {canUpdate && mcu.isGateway && (
+                        <button
+                          onClick={() => setConfirmMetaTarget(mcu.id)}
+                          className="h-7 w-7 rounded border border-border flex items-center justify-center text-muted-foreground hover:text-primary hover:border-primary transition-colors"
+                          title={t("data.mcus.meta.push")}
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       {canUpdate && (
                         <button
                           onClick={() => setEditTarget(mcu.id)}
@@ -797,6 +892,8 @@ export function MCUsTable({
             isGateway: Boolean(editMcu.isGateway),
             maxHops: String(editMcu.maxHops ?? 4),
             reportIntervalSec: String(editMcu.reportIntervalSec ?? 10),
+            wifiSsid: editMcu.wifiSsid ?? "",
+            wifiPassword: "",
             autoControlledIrrigation: editMcu.autoControlledIrrigation,
             isActive: editMcu.isActive,
             fk_irrigationField: editMcu.fk_irrigationField ?? irrigationFieldId,
@@ -881,6 +978,63 @@ export function MCUsTable({
               {regenerateKey.isPending
                 ? t("data.mcus.apiKey.generating")
                 : t("data.mcus.apiKey.regenConfirm")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── Confirm gateway meta push ── */}
+      <Dialog
+        open={!!confirmMetaTarget}
+        onOpenChange={() => setConfirmMetaTarget(null)}
+      >
+        <DialogContent className="sm:max-w-[420px]">
+          <DialogHeader>
+            <DialogTitle className="text-[16px] font-semibold">
+              {t("data.mcus.meta.title")}
+            </DialogTitle>
+          </DialogHeader>
+          <div className="flex flex-col gap-3 py-2">
+            <p className="text-[13px] text-muted-foreground">
+              {t("data.mcus.meta.message")}
+            </p>
+            <div className="p-3 rounded-lg bg-[#FEF3DC] border border-[#E89B2D]">
+              <p className="text-[12px] text-[#B8780E] font-medium">
+                {t("data.mcus.meta.warning")}
+              </p>
+            </div>
+            <p className="text-[11px] text-muted-foreground">
+              {t("data.mcus.meta.privilege")}
+            </p>
+            {pushMeta.error && (
+              <p className="text-[12px] text-[#D95F5F]">
+                {pushMeta.error.message}
+              </p>
+            )}
+          </div>
+          <DialogFooter className="gap-2">
+            <Button
+              variant="outline"
+              onClick={() => setConfirmMetaTarget(null)}
+              className="border-border"
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              onClick={() =>
+                confirmMetaTarget && pushMeta.mutate({ id: confirmMetaTarget })
+              }
+              disabled={pushMeta.isPending}
+              className="bg-primary hover:bg-primary/90 text-white gap-2"
+            >
+              <Upload
+                className={`h-3.5 w-3.5 ${
+                  pushMeta.isPending ? "animate-pulse" : ""
+                }`}
+              />
+              {pushMeta.isPending
+                ? t("data.mcus.meta.sending")
+                : t("data.mcus.meta.confirm")}
             </Button>
           </DialogFooter>
         </DialogContent>

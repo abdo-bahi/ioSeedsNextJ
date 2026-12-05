@@ -210,6 +210,15 @@ model MCU {
   reportedConfigVersion Int?      // version the node last acknowledged
   reportIntervalSec     Int       @default(10)
 
+  // ── Gateway meta config (pushed encrypted over MQTT) ───────────────
+  // Wi-Fi is per board and edited in the app. The broker address/credentials
+  // come from the server env (same for every gateway) and are never stored here.
+  // `wifiPassword` is write-only in the API: it is never returned to clients.
+  wifiSsid            String?
+  wifiPassword        String?
+  metaVersion         Int     @default(0) // increments on every meta push
+  reportedMetaVersion Int?                // version the gateway last applied
+
   createdAt                DateTime  @default(now())
   updatedAt                DateTime  @updatedAt
 

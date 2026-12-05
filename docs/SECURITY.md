@@ -39,10 +39,71 @@ role (which can read sessions, users and audit logs).
    worker logs a warning and falls back to `DATABASE_URL`.
 
 3. Network exposure: Postgres is now published on `127.0.0.1:5432` only. MQTT
-   stays on the LAN because the gateways connect to it — put it behind a firewall
-   or VPN, and add per-field MQTT users + ACLs (next step).
+   plaintext (`1883`) is bound to `127.0.0.1` for the local worker; gateways use
+   the TLS listener on `8883` (see section 2).
 
-## 2. Publish bridge (Next.js → worker → broker)
+## 2. MQTTS for field gateways
+
+The broker keeps speaking MQTT, but gateways now connect over TLS on port
+`8883`. Only the gateway is an MQTT client; sensor/actuator nodes stay
+ESP-NOW-only and never receive Wi-Fi or broker credentials.
+
+- **Private CA, pinned in firmware.** `docker/certs/generate-certs.sh` creates an
+  EC P-256 CA and a server certificate. `docker/mosquitto.conf` serves it on
+  `8883`. The gateway pins `ca.crt` via `setCACert()`, so no public CA or
+  Let's Encrypt account is needed. Never use `setInsecure()`.
+- **SANs matter.** The server certificate must include the address the gateway
+  dials (`IP:192.168.100.35` by default). Regenerate with `--force` if the broker
+  IP or hostname changes.
+- **Clock matters.** ESP32 TLS validation needs a valid date. The gateway starts
+  SNTP after joining Wi-Fi and falls back to the firmware build timestamp if the
+  network has no time source. Build the firmware after generating the certs, or
+  the fallback clock can be older than the certificate.
+- **Ports.** `8883` is exposed on `0.0.0.0` for gateways; `1883` and `9001` are
+  loopback-only. Existing gateways on the old plaintext port must be reflashed.
+
+Setup:
+
+```bash
+./docker/certs/generate-certs.sh
+# paste docker/certs/ca.crt into MQTT_CA_CERT in the gateway sketch
+docker compose up -d mosquitto
+```
+
+Per-field MQTT users + ACLs and per-gateway client certificates (mTLS) are still
+recommended; today gateways share the broker username/password over TLS.
+
+### Encrypted gateway meta config
+
+TLS protects the hop, but the broker still terminates it. Gateway Wi-Fi and
+broker settings are therefore also encrypted end-to-end:
+
+- **What is pushed:** `{farmId, fieldId, wifiSsid, wifiPassword, mqttHost,
+  mqttPort, mqttUser, mqttPassword}` as AES-256-GCM.
+- **Where it lives:** Wi-Fi is per MCU (`MCU.wifiSsid` / `MCU.wifiPassword`,
+  edited in the app). The broker host/port/user/password come from `.env`
+  (`MQTT_GATEWAY_HOST`, `MQTT_GATEWAY_PORT`, `MQTT_USER`, `MQTT_PASSWORD`) and
+  are the same for every gateway. `wifiPassword` is write-only in the API: it is
+  never returned to clients.
+- **Key:** `HKDF-SHA256(SHA256(API_KEY), salt, "ioseeds-config-v1", 32)`. The
+  server already stores only `apiKeyHash`, so no extra secret is stored.
+- **Replay protection:** each push increments `MCU.metaVersion`; the gateway
+  persists the last applied version in NVS and rejects `v <= last`. The version
+  is also bound into the GCM AAD.
+- **Safe apply:** the gateway saves the previous settings to NVS, applies the
+  new ones, and waits up to 60 s for Wi-Fi + MQTT. If it cannot reconnect it
+  restores the old settings automatically. A power loss during the trial rolls
+  back on the next boot. The payload is published with `retain=false`.
+- **Confirmation:** the gateway publishes `{type:"meta_ack", version, ok}` on
+  `mesh/up`, authenticated with its API key; the worker stores
+  `MCU.reportedMetaVersion`.
+
+Triggering a push requires `canUpdate` on `mcu` for that field (the
+“Update metadata” button in the MCU table). Treat the DB and the server host as
+trusted: `wifiPassword` is stored in the database and in the gateway's NVS, which
+are not encrypted at rest unless you enable Postgres/NVS encryption.
+
+## 3. Publish bridge (Next.js → worker → broker)
 
 `POST http://127.0.0.1:3001` is the only way the app publishes to devices, so it
 is locked down:
@@ -59,7 +120,7 @@ The reverse direction (`/api/sse/broadcast`) uses the same constant-time check.
 Every inbound MQTT payload is validated with Zod before touching Prisma, and
 numeric values are range-checked.
 
-## 3. Per-device ESP-NOW identity
+## 4. Per-device ESP-NOW identity
 
 Before: every node used the gateway's API key, so the server could only prove
 “some device of this field sent this”. Any node could spoof another.
@@ -81,11 +142,18 @@ Now:
 Result: a node cannot impersonate another node, and an old frame cannot be
 replayed. `PAIR_REQ` now also requires possession of the device key.
 
-## 4. What is still open
+## 5. What is still open
 
 - Frames are authenticated but **not encrypted**; anyone in radio range can read
   them. Per-field AEAD (network key) is the next phase.
 - Nodes do not verify downlink frames, so an in-range attacker could inject a
   COMMAND/CONFIG addressed to a node. Same AEAD phase.
-- MQTT is plaintext (1883) with one shared broker account (Level 2).
+- MQTT payloads other than the gateway meta config are still plaintext JSON
+  inside TLS: the broker (and anything terminating TLS) can read threshold,
+  command and telemetry payloads. Extending end-to-end encryption to those is
+  the next phase.
+- Gateways share one broker username/password; per-field users, ACLs and
+  per-gateway client certificates (mTLS) are not done yet.
+- `wifiPassword` and the gateway's NVS are not encrypted at rest. Enable NVS
+  encryption (and a DB/disk encryption layer) if physical theft is in scope.
 - The worker's replay cache is in memory; a restart forgets it.

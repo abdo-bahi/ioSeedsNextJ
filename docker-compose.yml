@@ -52,13 +52,15 @@ services:
     container_name: irrigation_mqtt
     restart: unless-stopped
     ports:
-      # Must stay reachable from the field gateways on the LAN.
-      # Put this behind a firewall / VPN, and add per-field MQTT users + ACLs.
-      - "0.0.0.0:28883:1883"   # MQTT (1883 is inside a Windows-excluded port range on this host)
+      # Plain MQTT: loopback only. The worker runs on this host.
+      - "127.0.0.1:28883:1883"
+      # MQTTS: reachable from the field gateways on the LAN.
+      - "0.0.0.0:8883:8883"
       - "127.0.0.1:9001:9001"  # WebSocket: loopback only (browser debugging)
     volumes:
       - ./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf
       - ./docker/mosquitto_passwd:/mosquitto/config/passwd
+      - ./docker/certs:/mosquitto/certs:ro
       - mosquitto_data:/mosquitto/data
       - mosquitto_logs:/mosquitto/log
     healthcheck:

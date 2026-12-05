@@ -82,6 +82,7 @@ GRANT UPDATE (
   "macAddress",
   "configVersion",
   "reportedConfigVersion",
+  "reportedMetaVersion",
   "updatedAt"
 ) ON "MCU" TO :"worker_user";
 
