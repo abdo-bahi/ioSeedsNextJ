@@ -181,6 +181,19 @@ model IrrigationField {
   pairingMaxSeconds Int       @default(1800)
   fk_FarmingUnit String
   FarmingUnit    FarmingUnit  @relation(fields: [fk_FarmingUnit], references: [id], onDelete: Cascade)
+
+  // ── Gateway meta config (per field, pushed encrypted to the gateway MCU) ──
+  // Wi-Fi is per field gateway; broker details come from server env.
+  // `gatewayWifiPassword` is write-only in the API: never returned to clients.
+  gatewayWifiSsid             String?
+  gatewayWifiPassword         String?
+  gatewayMetaVersion          Int     @default(0)
+  gatewayReportedMetaVersion  Int?
+
+  // Gateway MCU for this field (one per field, enforced by isGateway + isActive)
+  gatewayMcu MCU? @relation("FieldGateway", fields: [gatewayMcuId], references: [id], onDelete: SetNull)
+  gatewayMcuId String? @unique
+
   // reverse relations
   members        RoleMember[]
   mcu            MCU[]
@@ -210,25 +223,19 @@ model MCU {
   reportedConfigVersion Int?      // version the node last acknowledged
   reportIntervalSec     Int       @default(10)
 
-  // ── Gateway meta config (pushed encrypted over MQTT) ───────────────
-  // Wi-Fi is per board and edited in the app. The broker address/credentials
-  // come from the server env (same for every gateway) and are never stored here.
-  // `wifiPassword` is write-only in the API: it is never returned to clients.
-  wifiSsid            String?
-  wifiPassword        String?
-  metaVersion         Int     @default(0) // increments on every meta push
-  reportedMetaVersion Int?                // version the gateway last applied
-
   createdAt                DateTime  @default(now())
   updatedAt                DateTime  @updatedAt
 
   fk_irrigationField String
   irrigationField    IrrigationField @relation(fields: [fk_irrigationField], references: [id], onDelete: Cascade)
 
+  // Inverse of IrrigationField.gatewayMcu (only one MCU per field can be the gateway)
+  fieldGateway IrrigationField? @relation("FieldGateway")
+
   // reverse relations
   sensors   Sensor[]
   actuators Actuator[]
-    notifications Notification[]
+  notifications Notification[]
 
 
   @@unique([fk_irrigationField, name])
@@ -582,6 +589,20 @@ model Notification {
 
   fk_mcu         String?
   mcu            MCU?     @relation(fields:[fk_mcu], references:[id], onDelete:SetNull)
+}
+
+// Persistent replay cache for mesh frames (survives worker restarts).
+// Keyed by (fieldId, mcuId, counter) to detect duplicate ESP-NOW frames
+// even after worker restart or MQTT redelivery.
+model MeshFrameReplay {
+  id        String   @id @default(cuid())
+  fieldId   String
+  mcuId     String   // meshId as string (e.g. "42")
+  counter   Int
+  createdAt DateTime @default(now())
+
+  @@unique([fieldId, mcuId, counter])
+  @@index([createdAt])
 }
 
 enum NotifChannel {

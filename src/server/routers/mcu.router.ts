@@ -8,7 +8,7 @@ import { TRPCError } from "@trpc/server";
 import { audit } from "../../lib/audit";
 import { assertCan } from "@/lib/permissions";
 import { meshCfg, meshTopic } from "@/lib/mesh-config";
-import { gatewayBrokerConfig, sealGatewayMeta } from "@/lib/gateway-meta";
+
 
 const MCUStatusZ = z.enum(["ONLINE", "OFFLINE", "SLEEPING", "ERROR"]);
 
@@ -28,7 +28,7 @@ export const mcuRouter = router({
   getAllMcus: publicProc
     .input(z.object({ irrigationFieldId: z.string() }))
     .query(async ({ input }) => {
-      return await prisma.mCU.findMany({
+      const mcus = await prisma.mCU.findMany({
         where: { fk_irrigationField: input.irrigationFieldId },
         orderBy: { createdAt: "asc" },
         select: {
@@ -50,11 +50,6 @@ export const mcuRouter = router({
           configVersion: true,
           reportedConfigVersion: true,
           reportIntervalSec: true,
-          // Gateway meta config. `wifiPassword` is intentionally NOT selected:
-          // it is write-only and never leaves the server.
-          wifiSsid: true,
-          metaVersion: true,
-          reportedMetaVersion: true,
           // sensor + actuator counts
           _count: {
             select: {
@@ -64,8 +59,24 @@ export const mcuRouter = router({
           },
           // include battery percent
           batteryPercent: true,
+          // field's gateway meta config (for UI badge on gateway rows)
+          irrigationField: {
+            select: {
+              gatewayMetaVersion: true,
+              gatewayReportedMetaVersion: true,
+              gatewayWifiSsid: true,
+            },
+          },
         },
       });
+
+      // Attach field-level meta to each MCU for backward compatibility with UI
+      return mcus.map((mcu) => ({
+        ...mcu,
+        metaVersion: mcu.irrigationField?.gatewayMetaVersion ?? 0,
+        reportedMetaVersion: mcu.irrigationField?.gatewayReportedMetaVersion ?? null,
+        wifiSsid: mcu.irrigationField?.gatewayWifiSsid ?? null,
+      }));
     }),
 
   // ── Create ──────────────────────────────────────────────────────
@@ -84,9 +95,6 @@ export const mcuRouter = router({
         isGateway: z.boolean().default(false),
         maxHops: z.number().int().min(1).max(8).default(4),
         reportIntervalSec: z.number().int().min(2).max(3600).default(10),
-        // Gateway meta config. Wi-Fi is per board; the broker stays in env.
-        wifiSsid: z.string().trim().min(1).max(32).optional(),
-        wifiPassword: z.string().max(64).optional(),
       })
     )
     .mutation(async ({ input, ctx }) => {
@@ -124,8 +132,6 @@ export const mcuRouter = router({
             status: MCUStatus.OFFLINE, // ← always starts OFFLINE updated on connection
             apiKeyHash,
           },
-          // Never return the Wi-Fi password to the client.
-          omit: { wifiPassword: true },
         });
       } catch (e) {
         if ((e as { code?: string }).code === "P2002") {
@@ -173,13 +179,10 @@ export const mcuRouter = router({
         isGateway: z.boolean().optional(),
         maxHops: z.number().int().min(1).max(8).optional(),
         reportIntervalSec: z.number().int().min(2).max(3600).optional(),
-        // Gateway meta config. An empty wifiPassword means "keep the current one".
-        wifiSsid: z.string().trim().min(1).max(32).optional(),
-        wifiPassword: z.string().max(64).optional(),
       })
     )
     .mutation(async ({ input, ctx }) => {
-      const { id, wifiPassword, ...data } = input; 
+      const { id, ...data } = input; 
        const prev = await prisma.mCU.findUnique({
           where: { id: id },
               include: {
@@ -207,7 +210,7 @@ export const mcuRouter = router({
           });
         }
 
-        // One field gateway per field.
+        // One field gateway per field + auto-link IrrigationField.gatewayMcuId.
         if (data.isGateway === true && !prev.isGateway) {
           const existingGateway = await prisma.mCU.count({
             where: {
@@ -222,6 +225,17 @@ export const mcuRouter = router({
               message: "Ce champ a déjà un MCU passerelle.",
             });
           }
+          // Link this MCU as the field's gateway.
+          await prisma.irrigationField.update({
+            where: { id: fieldId },
+            data: { gatewayMcuId: prev.id },
+          });
+        } else if (data.isGateway === false && prev.isGateway) {
+          // Unlink if this was the gateway and is no longer.
+          await prisma.irrigationField.update({
+            where: { id: fieldId, gatewayMcuId: prev.id },
+            data: { gatewayMcuId: null },
+          });
         }
 
         // Interval is a node setting: bump the version so the node re-syncs.
@@ -251,11 +265,7 @@ export const mcuRouter = router({
             // The field gateway has no mesh ID: it is not a mesh device.
             ...(data.isGateway === true ? { meshId: null } : {}),
             ...(meshChanged ? { configVersion: { increment: 1 } } : {}),
-            // Empty means "keep the stored password".
-            ...(wifiPassword ? { wifiPassword } : {}),
           },
-          // Never return the Wi-Fi password to the client.
-          omit: { wifiPassword: true },
         })
 
       // Mesh CONFIG downlink (never retained: a stale command must not replay).
@@ -319,76 +329,6 @@ export const mcuRouter = router({
       })
 
       return updated
-    }),
-
-  // ── Push encrypted gateway meta config ──────────────────────────
-  // Sends the stored Wi-Fi + env broker settings as an AES-256-GCM blob on the
-  // gateway's mesh/down topic. Not retained: secrets must not sit on the broker.
-  pushGatewayMeta: protectedProc
-    .input(z.object({ id: z.string() }))
-    .mutation(async ({ input, ctx }) => {
-      const mcu = await prisma.mCU.findUnique({
-        where: { id: input.id },
-        include: { irrigationField: { include: { FarmingUnit: true } } },
-      });
-      if (!mcu) throw new TRPCError({ code: "NOT_FOUND" });
-
-      await assertCan(ctx.user.id, "mcu", mcu.fk_irrigationField, "canUpdate");
-
-      if (!mcu.isGateway) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "La configuration réseau ne s'applique qu'à la passerelle du champ.",
-        });
-      }
-      if (!mcu.wifiSsid) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "Renseignez le SSID Wi-Fi de la passerelle avant l'envoi.",
-        });
-      }
-
-      const farmId = mcu.irrigationField.FarmingUnit?.id;
-      if (!farmId) throw new TRPCError({ code: "BAD_REQUEST" });
-
-      const broker = gatewayBrokerConfig();
-      if (!broker.mqttHost) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "MQTT_GATEWAY_HOST / MQTT_BROKER_URL n'est pas configuré.",
-        });
-      }
-
-      // Version is the replay counter: the gateway rejects anything <= its own.
-      const bumped = await prisma.mCU.update({
-        where: { id: mcu.id },
-        data: { metaVersion: { increment: 1 } },
-        select: { metaVersion: true },
-      });
-
-      const sealed = sealGatewayMeta(mcu.apiKeyHash, bumped.metaVersion, {
-        farmId,
-        fieldId: mcu.fk_irrigationField,
-        wifiSsid: mcu.wifiSsid,
-        wifiPassword: mcu.wifiPassword ?? "",
-        ...broker,
-      });
-
-      await publishToMCU(
-        meshTopic(farmId, mcu.fk_irrigationField),
-        { cmd: "meta", ...sealed },
-        { retain: false }
-      );
-
-      await audit({
-        tableName: "MCU",
-        rowId: mcu.id,
-        action: "UPDATE",
-        newValue: { metaVersion: bumped.metaVersion, wifiSsid: mcu.wifiSsid },
-        fk_user: ctx.user.id,
-      });
-
-      return { metaVersion: bumped.metaVersion };
     }),
 
   // ── Delete ──────────────────────────────────────────────────────

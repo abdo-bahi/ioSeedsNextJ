@@ -255,10 +255,11 @@ async function validateMCU(mcuId: string, fieldId: string, rawApiKey: string) {
 // The server stores only that SHA256 (apiKeyHash), so it can verify the tag without
 // keeping the raw device key. A node therefore cannot impersonate another node.
 async function findGatewayMCU(fieldId: string) {
-  return prisma.mCU.findFirst({
-    where: { fk_irrigationField: fieldId, isGateway: true, isActive: true },
-    select: { id: true, apiKeyHash: true },
+  const field = await prisma.irrigationField.findUnique({
+    where: { id: fieldId },
+    include: { gatewayMcu: { select: { id: true, apiKeyHash: true } } },
   });
+  return field?.gatewayMcu ?? null;
 }
 
 function hashEquals(rawApiKey: string, expectedHex: string): boolean {
@@ -298,33 +299,45 @@ function verifyMeshFrame(apiKeyHashHex: string, frame: MeshUp): boolean {
   return got.length === 8 && crypto.timingSafeEqual(expected, got);
 }
 
-// Reject an exact replay of a frame we already accepted (MQTT can redeliver, and a
-// captured gateway payload could be replayed). Bounded so memory stays flat.
-const seenFrames = new Set<string>();
-const seenFrameOrder: string[] = [];
-function firstTimeFrame(mcuId: string, counter: number): boolean {
-  const key = `${mcuId}:${counter}`;
-  if (seenFrames.has(key)) return false;
-  seenFrames.add(key);
-  seenFrameOrder.push(key);
-  if (seenFrameOrder.length > 8192) {
-    const old = seenFrameOrder.shift();
-    if (old) seenFrames.delete(old);
+// ── Persistent replay cache (DB-backed, survives worker restarts) ────────
+// Keyed by (fieldId, mcuId, counter) where mcuId = meshId as string.
+// Uses a unique index to handle concurrent inserts atomically.
+async function firstTimeFrame(fieldId: string, mcuId: string, counter: number): Promise<boolean> {
+  try {
+    await prisma.meshFrameReplay.create({
+      data: { fieldId, mcuId, counter },
+    });
+    return true;
+  } catch (e) {
+    const err = e as { code?: string };
+    if (err.code === "P2002") return false; // unique violation = already seen
+    throw e;
   }
-  return true;
 }
 
-// A re-paired / reflashed board restarts its counter. Forget its old counters so
+// A re-paired / reflashed board restarts its counter. Remove old entries so
 // the fresh sequence is accepted; the signature still proves it is the same key.
-function forgetFrames(mcuId: string) {
-  const prefix = `${mcuId}:`;
-  for (const key of seenFrames) {
-    if (key.startsWith(prefix)) seenFrames.delete(key);
-  }
-  for (let i = seenFrameOrder.length - 1; i >= 0; i--) {
-    if (seenFrameOrder[i].startsWith(prefix)) seenFrameOrder.splice(i, 1);
-  }
+async function forgetFrames(fieldId: string, mcuId: string) {
+  await prisma.meshFrameReplay.deleteMany({
+    where: { fieldId, mcuId },
+  });
 }
+
+// Background cleanup: remove entries older than 24h to keep the table bounded.
+// Runs every hour.
+setInterval(async () => {
+  try {
+    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const result = await prisma.meshFrameReplay.deleteMany({
+      where: { createdAt: { lt: cutoff } },
+    });
+    if (result.count > 0) {
+      console.log(`🧹 Cleaned ${result.count} old mesh frame replay entries`);
+    }
+  } catch (e) {
+    console.error("❌ Mesh frame replay cleanup error:", e);
+  }
+}, 60 * 60 * 1000);
 
 // A mesh frame names its source by the numeric ID flashed into the board.
 async function findMeshMCU(fieldId: string, meshId: number) {
@@ -853,15 +866,15 @@ async function handleGatewayMetaAck(fieldId: string, data: unknown) {
     return;
   }
 
-  await prisma.mCU.updateMany({
+  await prisma.irrigationField.updateMany({
     where: {
-      id: gateway.id,
+      id: fieldId,
       OR: [
-        { reportedMetaVersion: null },
-        { reportedMetaVersion: { lt: version } },
+        { gatewayReportedMetaVersion: null },
+        { gatewayReportedMetaVersion: { lt: version } },
       ],
     },
-    data: { reportedMetaVersion: version },
+    data: { gatewayReportedMetaVersion: version },
   });
   console.log(`✅ Gateway ${fieldId} applied meta v${version}`);
 }
@@ -897,8 +910,8 @@ async function handleMeshUp(fieldId: string, data: unknown) {
     return;
   }
 
-  // 4) Exact replays are dropped.
-  if (!firstTimeFrame(mcu.id, frame.counter)) {
+  // 4) Exact replays are dropped (persistent across worker restarts).
+  if (!firstTimeFrame(fieldId, String(mcu.meshId), frame.counter)) {
     console.warn(`⚠️  Mesh frame replay dropped (meshId=${frame.deviceId}, counter=${frame.counter})`);
     return;
   }
@@ -1149,7 +1162,7 @@ async function handleMeshPairReq(mcu: MeshMCU, data: MQTTData) {
       reportedConfigVersion: 0,
     },
   });
-  forgetFrames(mcu.id);
+  await forgetFrames(mcu.fk_irrigationField, String(mcu.meshId));
 
   await prisma.meshPairingWindow.update({
     where: { id: window.id },

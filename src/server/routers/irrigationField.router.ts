@@ -4,6 +4,10 @@ import { protectedProc, publicProc, router } from "../trpc"
 import { prisma } from "../../../prisma/lib/prisma"
 import { audit } from "../../lib/audit"
 import { assertCan, assertCanOnFarm } from "@/lib/permissions"
+import { publishToMCU } from "@/lib/mqtt-publish"
+import { meshTopic } from "@/lib/mesh-config"
+import { gatewayBrokerConfig, sealGatewayMeta } from "@/lib/gateway-meta"
+import { TRPCError } from "@trpc/server"
 
 export const irrigationFieldRouter = router({
   getAllByFarm: publicProc
@@ -191,4 +195,110 @@ export const irrigationFieldRouter = router({
 
       return deleted
     }),
+
+  // ── Push encrypted gateway meta config ──────────────────────────
+  // Sends the stored Wi-Fi + env broker settings as an AES-256-GCM blob on the
+  // gateway's mesh/down topic. Not retained: secrets must not sit on the broker.
+  pushGatewayMeta: protectedProc
+    .input(z.object({ fieldId: z.string() }))
+    .mutation(async ({ input, ctx }) => {
+      const field = await prisma.irrigationField.findUnique({
+        where: { id: input.fieldId },
+        include: {
+          FarmingUnit: true,
+          gatewayMcu: { select: { id: true, apiKeyHash: true } },
+        },
+      });
+      if (!field) throw new TRPCError({ code: "NOT_FOUND" });
+
+      await assertCan(ctx.user.id, "irrigationField", field.id, "canUpdate");
+
+      if (!field.gatewayMcu) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Ce champ n'a pas de MCU passerelle assigné.",
+        });
+      }
+      if (!field.gatewayWifiSsid) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Renseignez le SSID Wi-Fi de la passerelle avant l'envoi.",
+        });
+      }
+
+      const farmId = field.FarmingUnit?.id;
+      if (!farmId) throw new TRPCError({ code: "BAD_REQUEST" });
+
+      const broker = gatewayBrokerConfig();
+      if (!broker.mqttHost) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "MQTT_GATEWAY_HOST / MQTT_BROKER_URL n'est pas configuré.",
+        });
+      }
+
+      // Version is the replay counter: the gateway rejects anything <= its own.
+      const bumped = await prisma.irrigationField.update({
+        where: { id: field.id },
+        data: { gatewayMetaVersion: { increment: 1 } },
+        select: { gatewayMetaVersion: true },
+      });
+
+      const sealed = sealGatewayMeta(field.gatewayMcu.apiKeyHash, bumped.gatewayMetaVersion, {
+        farmId,
+        fieldId: field.id,
+        wifiSsid: field.gatewayWifiSsid,
+        wifiPassword: field.gatewayWifiPassword ?? "",
+        ...broker,
+      });
+
+      await publishToMCU(
+        meshTopic(farmId, field.id),
+        { cmd: "meta", ...sealed },
+        { retain: false }
+      );
+
+      await audit({
+        tableName: "IrrigationField",
+        rowId: field.id,
+        action: "UPDATE",
+        newValue: { gatewayMetaVersion: bumped.gatewayMetaVersion, gatewayWifiSsid: field.gatewayWifiSsid },
+        fk_user: ctx.user.id,
+      });
+
+      return { gatewayMetaVersion: bumped.gatewayMetaVersion };
+    }),
+
+  // ── Update gateway Wi-Fi (stored on field, not MCU) ────────────────
+  updateGatewayWifi: protectedProc
+    .input(z.object({
+      fieldId: z.string(),
+      wifiSsid: z.string().trim().min(1).max(32).optional(),
+      wifiPassword: z.string().max(64).optional(),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      const { fieldId, wifiSsid, wifiPassword } = input;
+
+      await assertCan(ctx.user.id, "irrigationField", fieldId, "canUpdate");
+
+      const field = await prisma.irrigationField.update({
+        where: { id: fieldId },
+        data: {
+          ...(wifiSsid !== undefined ? { gatewayWifiSsid: wifiSsid } : {}),
+          ...(wifiPassword !== undefined ? { gatewayWifiPassword: wifiPassword } : {}),
+        },
+        select: { id: true, gatewayWifiSsid: true },
+      });
+
+      await audit({
+        tableName: "IrrigationField",
+        rowId: fieldId,
+        action: "UPDATE",
+        newValue: { gatewayWifiSsid: field.gatewayWifiSsid },
+        fk_user: ctx.user.id,
+      });
+
+      return field;
+    }),
+
 })

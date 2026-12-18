@@ -38,8 +38,6 @@ type McuForm = {
   isGateway: boolean;
   maxHops: string;
   reportIntervalSec: string;
-  wifiSsid: string;
-  wifiPassword: string;
   autoControlledIrrigation: boolean;
   isActive: boolean;
   fk_irrigationField: string;
@@ -53,8 +51,6 @@ const emptyForm: McuForm = {
   isGateway: false,
   maxHops: "4",
   reportIntervalSec: "10",
-  wifiSsid: "",
-  wifiPassword: "",
   autoControlledIrrigation: true,
   isActive: true,
   fk_irrigationField: "",
@@ -373,49 +369,6 @@ function McuModal({
             </div>
           )}
 
-          {/* ── Gateway network (pushed encrypted, not stored in the sketch) ── */}
-          {form.isGateway && (
-            <div className="flex flex-col gap-3 p-3 rounded-lg border border-border bg-canvas/50">
-              <p className="text-[10px] font-semibold tracking-widest text-muted-foreground uppercase">
-                {t("data.mcus.form.network")}
-              </p>
-              <div className="flex flex-col gap-1.5">
-                <Label className="text-[12px] text-muted-foreground">
-                  {t("data.mcus.form.wifiSsid")}
-                </Label>
-                <Input
-                  value={form.wifiSsid}
-                  onChange={(e) => set("wifiSsid", e.target.value)}
-                  placeholder={t("data.mcus.form.wifiSsidPlaceholder")}
-                  className="border-border focus-visible:ring-primary"
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <Label className="text-[12px] text-muted-foreground">
-                  {t("data.mcus.form.wifiPassword")}
-                </Label>
-                <Input
-                  type="password"
-                  value={form.wifiPassword}
-                  onChange={(e) => set("wifiPassword", e.target.value)}
-                  placeholder={
-                    initial
-                      ? t("data.mcus.form.wifiPasswordKeep")
-                      : t("data.mcus.form.wifiPasswordPlaceholder")
-                  }
-                  autoComplete="new-password"
-                  className="border-border focus-visible:ring-primary"
-                />
-                <p className="text-[11px] text-muted-foreground">
-                  {t("data.mcus.form.wifiPasswordHint")}
-                </p>
-              </div>
-              <p className="text-[11px] text-muted-foreground">
-                {t("data.mcus.form.mqttEnvHint")}
-              </p>
-            </div>
-          )}
-
           <div className="flex flex-col gap-1.5">
             <Label className="text-[12px] text-muted-foreground">
               {t("data.mcus.form.interval")}
@@ -577,10 +530,18 @@ export function MCUsTable({
 
   // Encrypt the stored Wi-Fi + env broker settings and publish them to the
   // gateway. The gateway applies them with a trial/rollback window.
-  const pushMeta = trpc.mcu.pushGatewayMeta.useMutation({
+  // Now uses the field router (meta config is per field, not per MCU).
+  const pushMeta = trpc.irrigationField.pushGatewayMeta.useMutation({
     onSuccess: () => {
       invalidate();
       setConfirmMetaTarget(null);
+    },
+  });
+
+  // Update gateway Wi-Fi credentials (stored on field)
+  const updateGatewayWifi = trpc.irrigationField.updateGatewayWifi.useMutation({
+    onSuccess: () => {
+      invalidate();
     },
   });
 
@@ -599,12 +560,6 @@ export function MCUsTable({
       isGateway: form.isGateway,
       maxHops: Number(form.maxHops) || 4,
       reportIntervalSec: Number(form.reportIntervalSec) || 10,
-      wifiSsid:
-        form.isGateway && form.wifiSsid.trim()
-          ? form.wifiSsid.trim()
-          : undefined,
-      wifiPassword:
-        form.isGateway && form.wifiPassword ? form.wifiPassword : undefined,
     });
   }
 
@@ -623,12 +578,6 @@ export function MCUsTable({
       reportIntervalSec: Number(form.reportIntervalSec) || 10,
       ...(!form.isGateway && form.meshId.trim()
         ? { meshId: Number(form.meshId) }
-        : {}),
-      ...(form.isGateway && form.wifiSsid.trim()
-        ? { wifiSsid: form.wifiSsid.trim() }
-        : {}),
-      ...(form.isGateway && form.wifiPassword
-        ? { wifiPassword: form.wifiPassword }
         : {}),
     });
   }
@@ -892,8 +841,6 @@ export function MCUsTable({
             isGateway: Boolean(editMcu.isGateway),
             maxHops: String(editMcu.maxHops ?? 4),
             reportIntervalSec: String(editMcu.reportIntervalSec ?? 10),
-            wifiSsid: editMcu.wifiSsid ?? "",
-            wifiPassword: "",
             autoControlledIrrigation: editMcu.autoControlledIrrigation,
             isActive: editMcu.isActive,
             fk_irrigationField: editMcu.fk_irrigationField ?? irrigationFieldId,
@@ -1021,9 +968,11 @@ export function MCUsTable({
               {t("common.cancel")}
             </Button>
             <Button
-              onClick={() =>
-                confirmMetaTarget && pushMeta.mutate({ id: confirmMetaTarget })
-              }
+              onClick={() => {
+                if (!confirmMetaTarget) return;
+                const mcu = mcus?.find((m) => m.id === confirmMetaTarget);
+                if (mcu) pushMeta.mutate({ fieldId: mcu.fk_irrigationField });
+              }}
               disabled={pushMeta.isPending}
               className="bg-primary hover:bg-primary/90 text-white gap-2"
             >
