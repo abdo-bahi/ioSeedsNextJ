@@ -9,6 +9,7 @@ dotenv.config({ path: path.resolve(__dirname, "../.env") });
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../generated/prisma/client";
 import type { MCU } from "../generated/prisma/client";
+import type { Prisma } from "../generated/prisma/client";
 import { notify } from "../src/lib/notifications";
 import { convertRawToPhysical } from "../src/lib/sensor-conversion";
 import {
@@ -22,35 +23,35 @@ import {
 import http from "http";
 
 interface MQTTData {
-  value?:      string | number
-  rawValue?:   string | number
-  unit?:       string
-  state?:      string | boolean | number
-  status?:     string
-  source?:     string
-  apiKey?:     string
-  commandId?:  string
-  success?:    boolean
-  message?:    string
+  value?: string | number;
+  rawValue?: string | number;
+  unit?: string;
+  state?: string | boolean | number;
+  status?: string;
+  source?: string;
+  apiKey?: string;
+  commandId?: string;
+  success?: boolean;
+  message?: string;
   // Battery — devices may send either field name.
-  batteryPercent?: string | number
-  battery?:        string | number
+  batteryPercent?: string | number;
+  battery?: string | number;
   // Mesh envelope (gateway → server). The gateway adds apiKey/deviceId/counter/hops.
-  type?:       string
-  deviceId?:   number
-  counter?:    number
-  hops?:       number
-  ttl?:        number
-  mac?:        string
-  cfgVersion?: number
+  type?: string;
+  deviceId?: number;
+  counter?: number;
+  hops?: number;
+  ttl?: number;
+  mac?: string;
+  cfgVersion?: number;
   // REPORT: [{ sensorId, value?, rawValue? }] or { "<sensorId>": { value } }
-  data?:       unknown
+  data?: unknown;
   // REPORT: threshold edges the gateway fired, for notifications.
-  thr?:        { id: string; dir: number; value: number }[]
+  thr?: { id: string; dir: number; value: number }[];
   // ACK: explicit name of the acknowledged message ("pair_ok" | "config" | "command")
-  forType?:    string
-  refId?:      number   // ACK: cmdId or config version
-  result?:     number   // ACK: 0 = ok
+  forType?: string;
+  refId?: number; // ACK: cmdId or config version
+  result?: number; // ACK: 0 = ok
 }
 
 // ── Inbound payload schemas ────────────────────────────────────────
@@ -66,7 +67,10 @@ const meshUpSchema = z.object({
   hdr: z.string().regex(/^[0-9a-f]{22}$/i),
   auth: z.string().regex(/^[0-9a-f]{16}$/i),
   raw: z.string().max(256).optional(),
-  mac: z.string().regex(/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i).optional(),
+  mac: z
+    .string()
+    .regex(/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i)
+    .optional(),
   cfgVersion: z.number().int().min(0).max(255).optional(),
   data: z.unknown().optional(),
   // Threshold edges evaluated on the gateway for this REPORT. The gateway is
@@ -75,8 +79,8 @@ const meshUpSchema = z.object({
     .array(
       z.object({
         id: z.string().min(1).max(64),
-        dir: z.number().int().min(0).max(1),   // 0 = min, 1 = max
-        value: z.number(),                     // aggregated value after divisor
+        dir: z.number().int().min(0).max(1), // 0 = min, 1 = max
+        value: z.number(), // aggregated value after divisor
       })
     )
     .max(16)
@@ -95,7 +99,9 @@ const deviceMessageSchema = z
     unit: z.string().max(16).optional(),
     state: z.union([z.boolean(), z.string().max(16), z.number()]).optional(),
     status: z.string().max(32).optional(),
-    source: z.enum(["will", "connect", "disconnect", "message", "status"]).optional(),
+    source: z
+      .enum(["will", "connect", "disconnect", "message", "status"])
+      .optional(),
     commandId: z.string().max(64).optional(),
     batteryPercent: z.union([z.string(), z.number()]).optional(),
     battery: z.union([z.string(), z.number()]).optional(),
@@ -168,7 +174,8 @@ const httpServer = http.createServer((req, res) => {
     try {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       const result = publishBodySchema.safeParse(body);
-      if (!result.success) return reply(400, { error: "Invalid publish request" });
+      if (!result.success)
+        return reply(400, { error: "Invalid publish request" });
       parsed = result.data;
     } catch {
       return reply(400, { error: "Invalid JSON" });
@@ -182,7 +189,9 @@ const httpServer = http.createServer((req, res) => {
       qos: 2,
       retain: parsed.retain,
     });
-    console.log(`📤 Published to ${parsed.topic}${parsed.retain ? " (retained)" : ""}`);
+    console.log(
+      `📤 Published to ${parsed.topic}${parsed.retain ? " (retained)" : ""}`
+    );
     reply(200, { ok: true });
   });
 });
@@ -192,7 +201,9 @@ httpServer.listen(
   process.env.WORKER_BIND ?? "127.0.0.1",
   () => {
     console.log(
-      `📡 Worker HTTP server on ${process.env.WORKER_BIND ?? "127.0.0.1"}:${process.env.WORKER_PORT ?? 3001}`
+      `📡 Worker HTTP server on ${process.env.WORKER_BIND ?? "127.0.0.1"}:${
+        process.env.WORKER_PORT ?? 3001
+      }`
     );
   }
 );
@@ -222,6 +233,118 @@ function resolveWorkerDatabaseUrl(): string {
 
 const adapter = new PrismaPg({ connectionString: resolveWorkerDatabaseUrl() });
 const prisma = new PrismaClient({ adapter });
+
+// ── EnvironmentData batch buffer (flushes every 5s or 500 rows) ─────────
+// Uses raw SQL INSERT ... ON CONFLICT for TimescaleDB hypertable performance.
+interface EnvDataRow {
+  id: string;
+  value: number;
+  rawValue: number | null;
+  createdAt: Date;
+  fk_sensor: string;
+  fk_action: string | null;
+}
+const envDataBuffer: EnvDataRow[] = [];
+const ENV_BATCH_MAX = 500;
+const ENV_BATCH_MS = 5000;
+
+async function flushEnvDataBuffer() {
+  if (envDataBuffer.length === 0) return;
+  const rows = envDataBuffer.splice(0, ENV_BATCH_MAX);
+  const values = rows
+    .map(
+      (r) =>
+        `('${r.id}',${r.value},${
+          r.rawValue ?? "NULL"
+        },'${r.createdAt.toISOString()}','${r.fk_sensor}',${
+          r.fk_action ? `'${r.fk_action}'` : "NULL"
+        })`
+    )
+    .join(",");
+  const sql = `
+    INSERT INTO "EnvironmentData" ("id","value","rawValue","createdAt","fk_sensor","fk_action")
+    VALUES ${values}
+    ON CONFLICT ("id","createdAt") DO NOTHING
+  `;
+  try {
+    await prisma.$executeRawUnsafe(sql);
+  } catch (e) {
+    console.error(
+      "❌ EnvironmentData batch insert failed, falling back to individual:",
+      e
+    );
+    // Fallback: individual inserts so we don't lose data
+    for (const r of rows) {
+      try {
+        await prisma.environmentData.create({ data: r });
+      } catch (e2) {
+        console.error("❌ Individual insert also failed:", e2);
+      }
+    }
+  }
+}
+
+// Periodic flush
+setInterval(flushEnvDataBuffer, ENV_BATCH_MS);
+// Flush on shutdown
+process.on("SIGINT", flushEnvDataBuffer);
+process.on("SIGTERM", flushEnvDataBuffer);
+
+// ── Dead letter queue for failed mesh frames ────────────────────────────
+async function deadLetterMeshFrame(
+  fieldId: string,
+  mcuId: string,
+  counter: number,
+  payload: unknown,
+  error: Error | string
+) {
+  const errMsg = error instanceof Error ? error.message : String(error);
+  try {
+    await prisma.meshFrameDeadLetter.create({
+      data: {
+        fieldId,
+        mcuId,
+        counter,
+        payload: payload as Prisma.InputJsonValue,
+        error: errMsg,
+      },
+    });
+    console.warn(
+      `📥 Dead-lettered mesh frame: field=${fieldId} mcu=${mcuId} counter=${counter}`
+    );
+  } catch (e) {
+    console.error("❌ Failed to write dead letter:", e);
+  }
+}
+
+async function retryDeadLetters() {
+  const cutoff = new Date(Date.now() - 60 * 60 * 1000); // retry frames from last hour
+  const dead = await prisma.meshFrameDeadLetter.findMany({
+    where: { createdAt: { gte: cutoff }, attempts: { lt: 5 } },
+    take: 50,
+    orderBy: { createdAt: "asc" },
+  });
+  for (const d of dead) {
+    try {
+      // Re-process by calling handleMeshUp directly
+      await handleMeshUp(d.fieldId, d.payload);
+      await prisma.meshFrameDeadLetter.delete({ where: { id: d.id } });
+      console.log(`♻️  Replayed dead letter: ${d.id}`);
+    } catch (e) {
+      await prisma.meshFrameDeadLetter.update({
+        where: { id: d.id },
+        data: {
+          attempts: { increment: 1 },
+          lastAttempt: new Date(),
+          error: String(e),
+        },
+      });
+    }
+  }
+}
+
+// Retry dead letters every 5 minutes
+setInterval(retryDeadLetters, 5 * 60 * 1000);
 
 const client = mqtt.connect(process.env.MQTT_BROKER_URL!, {
   username: process.env.MQTT_USER,
@@ -302,7 +425,11 @@ function verifyMeshFrame(apiKeyHashHex: string, frame: MeshUp): boolean {
 // ── Persistent replay cache (DB-backed, survives worker restarts) ────────
 // Keyed by (fieldId, mcuId, counter) where mcuId = meshId as string.
 // Uses a unique index to handle concurrent inserts atomically.
-async function firstTimeFrame(fieldId: string, mcuId: string, counter: number): Promise<boolean> {
+async function firstTimeFrame(
+  fieldId: string,
+  mcuId: string,
+  counter: number
+): Promise<boolean> {
   try {
     await prisma.meshFrameReplay.create({
       data: { fieldId, mcuId, counter },
@@ -373,7 +500,9 @@ async function loadMeshSensors(mcuId: string): Promise<MeshSensorForConfig[]> {
 
 // Actuators that participate in CONFIG: short wire ID + GPIO pin. Without this
 // list a node would fall back to its sketch's default pin after a resync.
-async function loadMeshActuators(mcuId: string): Promise<MeshActuatorForConfig[]> {
+async function loadMeshActuators(
+  mcuId: string
+): Promise<MeshActuatorForConfig[]> {
   return prisma.actuator.findMany({
     where: { fk_mcu: mcuId, isActive: true, meshActuatorId: { not: null } },
     orderBy: { meshActuatorId: "asc" },
@@ -402,14 +531,11 @@ function publishMeshDown(
 const lastConfigPush = new Map<string, number>();
 const CONFIG_PUSH_MIN_MS = 15_000;
 
-async function maybePushConfig(
-  mcu: MeshMCU,
-  sensors?: MeshSensorForConfig[]
-) {
+async function maybePushConfig(mcu: MeshMCU, sensors?: MeshSensorForConfig[]) {
   const meshId = mcu.meshId;
   if (meshId == null) return;
   const reported = mcu.reportedConfigVersion ?? 0;
-  if (reported >= mcu.configVersion) return;             // node is up to date
+  if (reported >= mcu.configVersion) return; // node is up to date
   const last = lastConfigPush.get(mcu.id) ?? 0;
   if (Date.now() - last < CONFIG_PUSH_MIN_MS) return;
   lastConfigPush.set(mcu.id, Date.now());
@@ -426,19 +552,22 @@ async function maybePushConfig(
 
 // ── SSE broadcast ──────────────────────────────────────────────────
 async function broadcast(event: string, data: unknown) {
-  console.log("📡 worker broadcast CALLED")
+  console.log("📡 worker broadcast CALLED");
 
   try {
-    await fetch(`${process.env.NEXT_PUBLIC_BETTER_AUTH_URL}/api/sse/broadcast`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-worker-key": process.env.WORKER_SECRET ?? "",
-      },
-      body: JSON.stringify({ event, data }),
-    });
-  } catch(error) {
-    console.error("❌ SSE broadcast failed:", error)
+    await fetch(
+      `${process.env.NEXT_PUBLIC_BETTER_AUTH_URL}/api/sse/broadcast`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-worker-key": process.env.WORKER_SECRET ?? "",
+        },
+        body: JSON.stringify({ event, data }),
+      }
+    );
+  } catch (error) {
+    console.error("❌ SSE broadcast failed:", error);
   }
 }
 
@@ -469,17 +598,25 @@ async function setMCUPresence(
   const changed = mcu.status !== status;
   // Log connectivity events (connect/disconnect/will) even when the status
   // didn't change (e.g. MCU was already ONLINE) so every session is recorded.
-  const loggable = changed || source === "connect" || source === "disconnect" || source === "will";
-  const event = status === "ONLINE" ? ("ON" as const)
-    : status === "OFFLINE" ? ("OFF" as const) : status; // SLEEPING / ERROR
+  const loggable =
+    changed ||
+    source === "connect" ||
+    source === "disconnect" ||
+    source === "will";
+  const event =
+    status === "ONLINE"
+      ? ("ON" as const)
+      : status === "OFFLINE"
+      ? ("OFF" as const)
+      : status; // SLEEPING / ERROR
 
-    console.log('***********battery mcu'+batteryPercent);
+  console.log("***********battery mcu" + batteryPercent);
 
   await prisma.mCU.update({
     where: { id: mcu.id },
     // The watchdog flags a device OFFLINE without any inbound message —
     // keep the real lastSeenAt instead of overwriting it with the flag time.
-    data: { 
+    data: {
       status,
       ...(source !== "watchdog" ? { lastSeenAt: new Date() } : {}),
       ...(batteryPercent !== undefined ? { batteryPercent } : {}),
@@ -503,10 +640,10 @@ async function setMCUPresence(
   if (changed && status === "OFFLINE") {
     await notify(
       {
-        type:    "MCU_INACTIVE",
-        title:   "📡 MCU hors ligne",
+        type: "MCU_INACTIVE",
+        title: "📡 MCU hors ligne",
         message: `${mcu.name} est passé hors ligne`,
-        fk_mcu:  mcu.id,
+        fk_mcu: mcu.id,
         fieldId: mcu.fk_irrigationField,
       },
       (d) => broadcast("notification", d),
@@ -533,17 +670,22 @@ async function checkDevicePresence() {
     const mcus = await prisma.mCU.findMany({
       where: { isActive: true },
       select: {
-        id: true, name: true, status: true, lastSeenAt: true,
-        sleepingTime: true, fk_irrigationField: true,
+        id: true,
+        name: true,
+        status: true,
+        lastSeenAt: true,
+        sleepingTime: true,
+        fk_irrigationField: true,
       },
     });
     const now = Date.now();
     for (const mcu of mcus) {
       if (!mcu.lastSeenAt || mcu.status === "OFFLINE") continue;
       const staleMs = now - mcu.lastSeenAt.getTime();
-      const allowedMs = mcu.sleepingTime > 0
-        ? Math.max(mcu.sleepingTime * 2 * 1000, 60_000)
-        : 120_000;
+      const allowedMs =
+        mcu.sleepingTime > 0
+          ? Math.max(mcu.sleepingTime * 2 * 1000, 60_000)
+          : 120_000;
       if (staleMs > allowedMs) {
         await setMCUPresence(mcu as MCU, "OFFLINE", "watchdog" as const);
       }
@@ -590,7 +732,18 @@ client.on("message", async (topic, payload) => {
         await handleGatewayMetaAck(fieldId, data);
         return;
       }
-      await handleMeshUp(fieldId, data);
+      try {
+        await handleMeshUp(fieldId, data);
+      } catch (e) {
+        const d = data as { deviceId?: unknown; counter?: unknown };
+        await deadLetterMeshFrame(
+          fieldId,
+          String(d.deviceId ?? "unknown"),
+          Number(d.counter ?? 0),
+          data,
+          e as Error
+        );
+      }
       return;
     }
 
@@ -629,7 +782,9 @@ client.on("message", async (topic, payload) => {
 
 // ── 1. Sensor data handler ─────────────────────────────────────────
 async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
-  console.log(`🌱 Sensor ${sensorId}: value=${data.value} raw=${data.rawValue}`);
+  console.log(
+    `🌱 Sensor ${sensorId}: value=${data.value} raw=${data.rawValue}`
+  );
 
   // Verify sensor belongs to this MCU
   const sensor = await prisma.sensor.findFirst({
@@ -645,7 +800,9 @@ async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
   // The ESP only sends the raw reading; the sensor's min/max analogue and
   // converted ranges (set in the app) are the source of truth.
   const rawValue =
-    data.rawValue !== undefined && data.rawValue !== null && data.rawValue !== ""
+    data.rawValue !== undefined &&
+    data.rawValue !== null &&
+    data.rawValue !== ""
       ? Number(data.rawValue)
       : null;
   const reportedValue =
@@ -671,20 +828,21 @@ async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
 
   const unit = data.unit ?? sensor.unit ?? "";
 
-  // Save reading (converted value + raw ADC)
-  await prisma.environmentData.create({
-    data: {
-      value,
-      rawValue,
-      fk_sensor: sensor.id,
-      fk_action: null,
-    },
+  // Save reading (converted value + raw ADC) — buffered for batch insert
+  envDataBuffer.push({
+    id: crypto.randomUUID(),
+    value,
+    rawValue,
+    createdAt: new Date(),
+    fk_sensor: sensor.id,
+    fk_action: null,
   });
+  if (envDataBuffer.length >= ENV_BATCH_MAX) await flushEnvDataBuffer();
 
   // Track sensor liveness + battery level reported by the sensor
   const batteryPercent = parseBattery(data);
-  console.log('***********battery sensor'+batteryPercent);
-  
+  console.log("***********battery sensor" + batteryPercent);
+
   await prisma.sensor.update({
     where: { id: sensor.id },
     data: {
@@ -693,27 +851,33 @@ async function handleSensorData(mcu: MCU, sensorId: string, data: MQTTData) {
     },
   });
 
-  // Broadcast to dashboard 
+  // Broadcast to dashboard
   await broadcast("sensor_reading", {
-    mcuId:      mcu.id,
-    sensorId:   sensor.id,
+    mcuId: mcu.id,
+    sensorId: sensor.id,
     sensorType: sensor.fk_sensorType,
-    fieldId:    mcu.fk_irrigationField,
+    fieldId: mcu.fk_irrigationField,
     value,
     rawValue,
     unit,
     batteryPercent: batteryPercent ?? sensor.batteryPercent ?? null,
-    timestamp:  new Date().toISOString(),
-  })
+    timestamp: new Date().toISOString(),
+  });
 
-  console.log(`✅ Reading saved: ${sensor.name} = ${value}${unit} (raw ${rawValue})`);
+  console.log(
+    `✅ Reading saved: ${sensor.name} = ${value}${unit} (raw ${rawValue})`
+  );
 
   // Thresholds are evaluated on the gateway (see cmd:"thresholds" downlink),
   // not here — the worker only records readings and tracks command ACKs.
 }
 
 // ── 2. Actuator state handler ──────────────────────────────────────
-async function handleActuatorState(mcu: MCU, actuatorId: string, data: MQTTData) {
+async function handleActuatorState(
+  mcu: MCU,
+  actuatorId: string,
+  data: MQTTData
+) {
   console.log(`⚡ Actuator ${actuatorId}: state=${data.state}`);
 
   // Verify actuator belongs to this MCU
@@ -727,18 +891,20 @@ async function handleActuatorState(mcu: MCU, actuatorId: string, data: MQTTData)
   }
 
   const newState =
-    data.state === true || data.state === "true" || data.state === 1 || data.state === "1";
+    data.state === true ||
+    data.state === "true" ||
+    data.state === 1 ||
+    data.state === "1";
   const batteryPercent = parseBattery(data);
-  console.log('***********battery actuator'+batteryPercent);
-
+  console.log("***********battery actuator" + batteryPercent);
 
   // Update targetState optimistically — opening always restarts the countdown
   await prisma.actuator.update({
     where: { id: actuatorId },
     data: {
-      targetState:     newState,
+      targetState: newState,
       toggleStartedAt: newState ? new Date() : null,
-      lastSeenAt:      new Date(),
+      lastSeenAt: new Date(),
       ...(batteryPercent !== undefined ? { batteryPercent } : {}),
     },
   });
@@ -751,17 +917,17 @@ async function handleActuatorState(mcu: MCU, actuatorId: string, data: MQTTData)
         sentAt: new Date(),
         fk_actuator: actuatorId,
         mcuAction: true,
-        fk_user:     null,         
+        fk_user: null,
       },
     });
 
     await notify(
       {
-        type:        "ACTUATOR_AUTO",
-        title:       "🤖 Action automatique",
-        message:     `${actuator.name} ${newState ? "ouvert" : "fermé"} par le MCU`,
+        type: "ACTUATOR_AUTO",
+        title: "🤖 Action automatique",
+        message: `${actuator.name} ${newState ? "ouvert" : "fermé"} par le MCU`,
         fk_actuator: actuatorId,
-        fieldId:     mcu.fk_irrigationField,
+        fieldId: mcu.fk_irrigationField,
       },
       (d) => broadcast("notification", d),
       prisma
@@ -789,7 +955,9 @@ async function handleMCUStatus(mcu: MCU, data: MQTTData) {
   // Preserve the firmware/broker-reported source (connect / will / disconnect),
   // otherwise derive from the status value.
   const source =
-    data.source === "will" || data.source === "connect" || data.source === "disconnect"
+    data.source === "will" ||
+    data.source === "connect" ||
+    data.source === "disconnect"
       ? (data.source as "will" | "connect" | "disconnect")
       : status === "OFFLINE"
       ? ("disconnect" as const)
@@ -813,9 +981,7 @@ async function handleAck(mcu: MCU, data: MQTTData) {
 
   const raw = String(data.status ?? "delivered").toUpperCase();
   const next: "WAITING" | "DELIVERED" | "EXECUTED" | "FAILED" =
-    raw === "EXECUTED" ? "EXECUTED"
-    : raw === "FAILED" ? "FAILED"
-    : "DELIVERED";
+    raw === "EXECUTED" ? "EXECUTED" : raw === "FAILED" ? "FAILED" : "DELIVERED";
 
   const action = await prisma.actions.findUnique({
     where: { id: data.commandId },
@@ -829,7 +995,8 @@ async function handleAck(mcu: MCU, data: MQTTData) {
   // Forward-only transitions: WAITING → {DELIVERED, EXECUTED, FAILED},
   // DELIVERED → {EXECUTED, FAILED}; EXECUTED/FAILED are terminal.
   const accepted =
-    current === "WAITING" || (current === "DELIVERED" && (next === "EXECUTED" || next === "FAILED"));
+    current === "WAITING" ||
+    (current === "DELIVERED" && (next === "EXECUTED" || next === "FAILED"));
   if (!accepted || current === next) return;
 
   await prisma.actions.update({
@@ -851,7 +1018,11 @@ async function handleAck(mcu: MCU, data: MQTTData) {
 // The gateway confirms it applied an encrypted meta config. This is a plain
 // status (not a mesh frame): it is authenticated with the gateway's API key.
 async function handleGatewayMetaAck(fieldId: string, data: unknown) {
-  const d = (data ?? {}) as { apiKey?: unknown; version?: unknown; ok?: unknown };
+  const d = (data ?? {}) as {
+    apiKey?: unknown;
+    version?: unknown;
+    ok?: unknown;
+  };
   const apiKey = typeof d.apiKey === "string" ? d.apiKey : "";
   const version = Number(d.version);
   if (!Number.isInteger(version) || version < 0) return;
@@ -885,7 +1056,9 @@ async function handleGatewayMetaAck(fieldId: string, data: unknown) {
 async function handleMeshUp(fieldId: string, data: unknown) {
   const parsed = meshUpSchema.safeParse(data);
   if (!parsed.success) {
-    console.warn(`⚠️  Mesh frame rejected — malformed payload for field=${fieldId}`);
+    console.warn(
+      `⚠️  Mesh frame rejected — malformed payload for field=${fieldId}`
+    );
     return;
   }
   const frame = parsed.data;
@@ -893,34 +1066,50 @@ async function handleMeshUp(fieldId: string, data: unknown) {
   // 1) The relay must be the field's gateway, using the gateway's own key.
   const gateway = await findGatewayMCU(fieldId);
   if (!gateway || !hashEquals(frame.apiKey, gateway.apiKeyHash)) {
-    console.warn(`⚠️  Mesh frame rejected — not the gateway of field=${fieldId}`);
+    console.warn(
+      `⚠️  Mesh frame rejected — not the gateway of field=${fieldId}`
+    );
     return;
   }
 
   // 2) The named source must exist in this field...
   const mcu = await findMeshMCU(fieldId, frame.deviceId);
   if (!mcu) {
-    console.warn(`⚠️  Mesh frame for unknown/unpaired meshId=${frame.deviceId} in field=${fieldId}`);
+    console.warn(
+      `⚠️  Mesh frame for unknown/unpaired meshId=${frame.deviceId} in field=${fieldId}`
+    );
     return;
   }
 
   // 3) ...and its own key must have signed the frame (per-device identity).
   if (!verifyMeshFrame(mcu.apiKeyHash, frame)) {
-    console.warn(`⚠️  Mesh frame rejected — bad signature for meshId=${frame.deviceId}`);
+    console.warn(
+      `⚠️  Mesh frame rejected — bad signature for meshId=${frame.deviceId}`
+    );
     return;
   }
 
   // 4) Exact replays are dropped (persistent across worker restarts).
   if (!firstTimeFrame(fieldId, String(mcu.meshId), frame.counter)) {
-    console.warn(`⚠️  Mesh frame replay dropped (meshId=${frame.deviceId}, counter=${frame.counter})`);
+    console.warn(
+      `⚠️  Mesh frame replay dropped (meshId=${frame.deviceId}, counter=${frame.counter})`
+    );
     return;
   }
 
   switch (frame.type) {
-    case "report":   await handleMeshReport(mcu, frame); break;
-    case "hello":    await handleMeshHello(mcu, frame); break;
-    case "pair_req": await handleMeshPairReq(mcu, frame); break;
-    case "ack":      await handleMeshAck(mcu, frame); break;
+    case "report":
+      await handleMeshReport(mcu, frame);
+      break;
+    case "hello":
+      await handleMeshHello(mcu, frame);
+      break;
+    case "pair_req":
+      await handleMeshPairReq(mcu, frame);
+      break;
+    case "ack":
+      await handleMeshAck(mcu, frame);
+      break;
   }
 }
 
@@ -960,11 +1149,19 @@ function reportEntries(raw: unknown): ReportEntry[] {
 
     const entry = rawEntry as Record<string, unknown>;
     const item: ReportEntry = { sensorId };
-    if (entry.value !== undefined && entry.value !== null && entry.value !== "") {
+    if (
+      entry.value !== undefined &&
+      entry.value !== null &&
+      entry.value !== ""
+    ) {
       const value = Number(entry.value);
       if (Number.isFinite(value)) item.value = value;
     }
-    if (entry.rawValue !== undefined && entry.rawValue !== null && entry.rawValue !== "") {
+    if (
+      entry.rawValue !== undefined &&
+      entry.rawValue !== null &&
+      entry.rawValue !== ""
+    ) {
       const rawValue = Number(entry.rawValue);
       if (Number.isFinite(rawValue)) item.rawValue = rawValue;
     }
@@ -1012,8 +1209,8 @@ async function handleThresholdEvents(mcu: MeshMCU, events: unknown) {
       threshold.sensorIds.length > 0
         ? threshold.sensorIds
         : threshold.fk_sensor
-          ? [threshold.fk_sensor]
-          : [];
+        ? [threshold.fk_sensor]
+        : [];
 
     let inField = false;
     if (sensorIds.length) {
@@ -1045,13 +1242,17 @@ async function handleThresholdEvents(mcu: MeshMCU, events: unknown) {
     if (!inField) continue;
 
     const dir = e.dir === 1 || e.dir === "1" ? 1 : 0;
-    const value = typeof e.value === "number" && Number.isFinite(e.value) ? e.value : null;
+    const value =
+      typeof e.value === "number" && Number.isFinite(e.value) ? e.value : null;
 
     await notify(
       {
         type: dir === 0 ? "MIN_THRESHOLD" : "MAX_THRESHOLD",
-        title: dir === 0 ? "📉 Seuil minimum atteint" : "📈 Seuil maximum atteint",
-        message: `${threshold.name ?? "Seuil"}${value === null ? "" : ` : ${value}`}`,
+        title:
+          dir === 0 ? "📉 Seuil minimum atteint" : "📈 Seuil maximum atteint",
+        message: `${threshold.name ?? "Seuil"}${
+          value === null ? "" : ` : ${value}`
+        }`,
         fk_sensor: threshold.fk_sensor ?? sensorIds[0],
         fk_actuator: threshold.fk_actuator ?? actionIds[0],
         fk_mcu: mcu.id,
@@ -1103,7 +1304,11 @@ async function handleMeshHello(mcu: MeshMCU, data: MQTTData) {
   // duplicate update on every REPORT/ACK.
   await touchMCU(mcu);
 
-  if (mcu.macAddress && data.mac && mcu.macAddress.toUpperCase() !== data.mac.toUpperCase()) {
+  if (
+    mcu.macAddress &&
+    data.mac &&
+    mcu.macAddress.toUpperCase() !== data.mac.toUpperCase()
+  ) {
     // A different board reports the same ID: a replacement must go through
     // pairing again (open a window and re-pair) instead of silently rebinding.
     console.warn(
@@ -1119,7 +1324,9 @@ async function handleMeshHello(mcu: MeshMCU, data: MQTTData) {
 async function handleMeshPairReq(mcu: MeshMCU, data: MQTTData) {
   const mac = String(data.mac ?? "").toUpperCase();
   if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)) {
-    console.warn(`⚠️  PAIR_REQ with bad MAC "${data.mac}" from meshId=${mcu.meshId}`);
+    console.warn(
+      `⚠️  PAIR_REQ with bad MAC "${data.mac}" from meshId=${mcu.meshId}`
+    );
     return;
   }
 
@@ -1133,7 +1340,9 @@ async function handleMeshPairReq(mcu: MeshMCU, data: MQTTData) {
   });
 
   if (!window) {
-    console.warn(`⚠️  PAIR_REQ for meshId=${mcu.meshId} outside an open window`);
+    console.warn(
+      `⚠️  PAIR_REQ for meshId=${mcu.meshId} outside an open window`
+    );
     return;
   }
 
@@ -1191,8 +1400,8 @@ async function handleMeshPairReq(mcu: MeshMCU, data: MQTTData) {
 // ACK closes the loop for COMMAND / CONFIG (PAIR_OK needs no server state change).
 async function handleMeshAck(mcu: MeshMCU, data: MQTTData) {
   const forType = String(data.forType ?? "");
-  const refId   = Number(data.refId);
-  const result  = Number(data.result ?? 0);
+  const refId = Number(data.refId);
+  const result = Number(data.result ?? 0);
 
   if (!Number.isInteger(refId)) return;
 
@@ -1211,10 +1420,12 @@ async function handleMeshAck(mcu: MeshMCU, data: MQTTData) {
     return;
   }
 
-  if (forType === MESH_ACK.PAIR_OK) return;              // nothing to store
+  if (forType === MESH_ACK.PAIR_OK) return; // nothing to store
 
   if (forType !== MESH_ACK.COMMAND) {
-    console.warn(`⚠️  Unknown ACK forType=${data.forType} from meshId=${mcu.meshId}`);
+    console.warn(
+      `⚠️  Unknown ACK forType=${data.forType} from meshId=${mcu.meshId}`
+    );
     return;
   }
 
@@ -1223,7 +1434,9 @@ async function handleMeshAck(mcu: MeshMCU, data: MQTTData) {
     orderBy: { createdAt: "desc" },
   });
   if (!action) {
-    console.warn(`⚠️  Mesh ACK for unknown command refId=${refId} (meshId=${mcu.meshId})`);
+    console.warn(
+      `⚠️  Mesh ACK for unknown command refId=${refId} (meshId=${mcu.meshId})`
+    );
     return;
   }
 
@@ -1279,7 +1492,9 @@ async function retryMeshCommands() {
       include: {
         actuator: {
           include: {
-            mcu: { include: { irrigationField: { include: { FarmingUnit: true } } } },
+            mcu: {
+              include: { irrigationField: { include: { FarmingUnit: true } } },
+            },
           },
         },
       },
@@ -1348,7 +1563,9 @@ export function publishActuatorCommand(
   // Retained: broker keeps the last state → a reconnecting MCU instantly
   // receives the current command when it (re)subscribes.
   client.publish(topic, payload, { qos: 1, retain: true });
-  console.log(`📤 Actuator cmd → ${actuatorId}: state=${targetState} (retained)`);
+  console.log(
+    `📤 Actuator cmd → ${actuatorId}: state=${targetState} (retained)`
+  );
 }
 
 // Send config update to MCU

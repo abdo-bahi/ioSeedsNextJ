@@ -13,9 +13,10 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
-import { Pencil, Trash2, MapPin, Plus } from "lucide-react"
+import { Pencil, Trash2, MapPin, Plus, Settings } from "lucide-react"
 import { t, type I18nKey } from "@/i18n"
 import { usePermissions } from "@/hooks/use-permissions"
+import { FieldSettings } from "./FieldSettings"
 
 const COLUMN_HEADERS: I18nKey[] = [
   "data.fields.columns.name",
@@ -208,6 +209,7 @@ export function IrrigationFieldsTable({ farmId }: { farmId: string }) {
   const [addOpen,    setAddOpen]    = useState(false)
   const [editTarget, setEditTarget] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  const [settingsTarget, setSettingsTarget] = useState<string | null>(null)
 
   // ── Queries ───────────────────────────────────────────────────
   const { data: fields, isLoading } = trpc.irrigationField.getAllByFarm.useQuery(
@@ -364,14 +366,25 @@ export function IrrigationFieldsTable({ farmId }: { farmId: string }) {
                       <button
                         onClick={() => setEditTarget(field.id)}
                         className="h-7 w-7 rounded border border-border flex items-center justify-center text-muted-foreground hover:text-primary hover:border-primary transition-colors"
+                        title={t("common.edit")}
                       >
                         <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    {canUpdate && (
+                      <button
+                        onClick={() => setSettingsTarget(field.id)}
+                        className="h-7 w-7 rounded border border-border flex items-center justify-center text-muted-foreground hover:text-primary hover:border-primary transition-colors"
+                        title={t("data.fields.settings.title")}
+                      >
+                        <Settings className="h-3.5 w-3.5" />
                       </button>
                     )}
                     {canDelete && (
                       <button
                         onClick={() => setDeleteTarget(field.id)}
                         className="h-7 w-7 rounded border border-border flex items-center justify-center text-muted-foreground hover:text-[#D95F5F] hover:border-[#D95F5F] transition-colors"
+                        title={t("common.delete")}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -447,6 +460,14 @@ export function IrrigationFieldsTable({ farmId }: { farmId: string }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* ── Field Settings (Gateway Wi-Fi + Meta Push) ── */}
+      <FieldSettings
+        open={!!settingsTarget}
+        onClose={() => setSettingsTarget(null)}
+        fieldId={settingsTarget ?? ""}
+        farmId={farmId}
+      />
 
     </div>
   )

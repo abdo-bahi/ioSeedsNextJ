@@ -26,6 +26,8 @@
 #include <mbedtls/md.h>
 #include <time.h>
 #include <sys/time.h>
+#include <esp_task_wdt.h>
+#include <esp_idf_version.h>
 
 // ── Compiled bootstrap defaults ───────────────────────────────────
 // Used only until the first encrypted meta config arrives. The app then pushes
@@ -169,6 +171,25 @@ static bool convertForThreshold(uint16_t nodeId, uint8_t sensorId, float raw, fl
 
 // MQTT reconnect / serial diagnostics timers.
 uint32_t nextMqttTry = 0, lastDiag = 0;
+
+// ── Non-blocking WiFi / SNTP state machine ────────────────────────────
+enum class NetState : uint8_t {
+  IDLE,
+  WIFI_CONNECTING,
+  WIFI_WAIT_IP,
+  SNTP_STARTED,
+  SNTP_WAIT,
+  SNTP_FALLBACK,
+  NET_READY,
+};
+NetState netState = NetState::IDLE;
+uint32_t netStateStart = 0;
+const uint32_t WIFI_TIMEOUT_MS = 30000;    // give up after 30s
+const uint32_t SNTP_TIMEOUT_MS = 20000;    // wait up to 20s for NTP
+const uint32_t WIFI_RETRY_MS = 10000;      // retry WiFi every 10s if disconnected
+
+// Task watchdog timeout (seconds)
+const uint32_t TASK_WDT_TIMEOUT_S = 30;
 
 // ── Small helpers ─────────────────────────────────────────────────
 void macToStr(const uint8_t *m, char *out) {               // out needs 18 bytes
@@ -796,13 +817,15 @@ void onMqtt(char *topic, byte *payload, unsigned int length) {
 }
 
 // ── Connections (never block: the mesh must keep running) ─────────
+// After initial connection, if WiFi drops, reset network state machine to retry.
 void ensureWifi(uint32_t now) {
   static uint32_t nextTry = 0;
   if (WiFi.status() == WL_CONNECTED) return;
-  if ((int32_t)(now - nextTry) < 0) return;               // retry every 5 s, never block
-  nextTry = now + 5000;
-  Serial.println("[WIFI] lost, reconnecting");
-  WiFi.begin(wifiSsid, wifiPass);
+  if ((int32_t)(now - nextTry) < 0) return;               // retry every 10 s, never block
+  nextTry = now + WIFI_RETRY_MS;
+  Serial.println("[WIFI] lost, restarting network stack");
+  WiFi.disconnect(true, false);
+  netState = NetState::IDLE;  // triggers full reconnect + SNTP
 }
 
 void ensureMqtt(uint32_t now) {
@@ -857,18 +880,82 @@ static time_t compileTimeEpoch() {
   return (time_t)(days * 86400 + hh * 3600 + mm * 60 + ss);
 }
 
-// Start SNTP and wait briefly. Returns true when the system clock looks valid.
-static bool syncClock() {
+// Start SNTP (non-blocking). Returns true when the system clock looks valid.
+static void startSntp() {
   configTime(0, 0, NTP_SERVER_1, NTP_SERVER_2);
-  uint32_t start = millis();
-  while (time(nullptr) < 1700000000 && millis() - start < 15000) delay(250);
-  if (time(nullptr) >= 1700000000) return true;
+  netState = NetState::SNTP_STARTED;
+  netStateStart = millis();
+}
 
+// Apply build-time fallback clock (used when SNTP fails or times out).
+static void applyBuildTimeFallback() {
   timeval tv;
   tv.tv_sec  = compileTimeEpoch();
   tv.tv_usec = 0;
   settimeofday(&tv, nullptr);
-  return false;
+  netState = NetState::SNTP_FALLBACK;
+  Serial.println("[TIME] build-time fallback applied");
+}
+
+// Non-blocking network state machine: WiFi → SNTP → ready.
+// Returns true when network is ready for MQTT.
+static bool runNetStateMachine(uint32_t now) {
+  switch (netState) {
+    case NetState::IDLE: {
+      WiFi.mode(WIFI_STA);
+      WiFi.setSleep(false);
+      WiFi.begin(wifiSsid, wifiPass);
+      netState = NetState::WIFI_CONNECTING;
+      netStateStart = now;
+      Serial.print("[WIFI] connecting");
+      return false;
+    }
+
+    case NetState::WIFI_CONNECTING: {
+      if (WiFi.status() == WL_CONNECTED) {
+        Serial.println();
+        Serial.println("[WIFI] IP " + WiFi.localIP().toString() + "  channel " + String(WiFi.channel()));
+        Serial.println("[WIFI] gateway MAC " + WiFi.macAddress());
+        startSntp();
+        return false;
+      }
+      if (now - netStateStart >= WIFI_TIMEOUT_MS) {
+        Serial.println("\n[WIFI] timeout, retrying...");
+        WiFi.disconnect(true, false);
+        netState = NetState::IDLE;
+        return false;
+      }
+      if ((now / 500) % 2 == 0) Serial.print(".");
+      return false;
+    }
+
+    case NetState::SNTP_STARTED: {
+      if (time(nullptr) >= 1700000000) {
+        time_t nowSec = time(nullptr);
+        struct tm utc;
+        gmtime_r(&nowSec, &utc);
+        Serial.printf("[TIME] SNTP  (%04d-%02d-%02d %02d:%02d:%02d UTC)\n",
+                      utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                      utc.tm_hour, utc.tm_min, utc.tm_sec);
+        netState = NetState::NET_READY;
+        return true;
+      }
+      if (now - netStateStart >= SNTP_TIMEOUT_MS) {
+        Serial.println("[TIME] SNTP timeout, using build-time fallback");
+        applyBuildTimeFallback();
+        netState = NetState::NET_READY;
+        return true;
+      }
+      return false;
+    }
+
+    case NetState::SNTP_FALLBACK:
+    case NetState::NET_READY:
+      return true;
+
+    default:
+      return false;
+  }
 }
 
 // ── Arduino entry points ──────────────────────────────────────────
@@ -879,55 +966,57 @@ void setup() {
   // first join. This also rolls back an interrupted trial.
   loadMeta();
 
-  // 1) Join the router first: the mesh then uses the router's channel.
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.begin(wifiSsid, wifiPass);
-  Serial.print("[WIFI] connecting");
-  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
-  Serial.println();
-  Serial.println("[WIFI] IP " + WiFi.localIP().toString() + "  channel " + String(WiFi.channel()));
-  Serial.println("[WIFI] gateway MAC " + WiFi.macAddress());
+  // Initialize Task Watchdog (subscribes the idle task for system health)
+  esp_task_wdt_config_t wdtConfig = {
+    .timeout_ms = TASK_WDT_TIMEOUT_S * 1000,
+    .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,  // all cores
+    .trigger_panic = true
+  };
+  esp_task_wdt_init(&wdtConfig);
+  esp_task_wdt_add(NULL);  // subscribe current task
 
-  // Stable client id per board so two gateways never kick each other off.
-  uint8_t mac[6];
-  WiFi.macAddress(mac);
-  snprintf(mqttClientId, sizeof(mqttClientId), "ioseeds-gw-%02X%02X%02X",
-           mac[3], mac[4], mac[5]);
-
-  // TLS needs a valid clock before the handshake. SNTP first, build time if
-  // the network has no time server.
-  bool clockOk = syncClock();
-  time_t nowSec = time(nullptr);
-  struct tm utc;
-  gmtime_r(&nowSec, &utc);
-  Serial.printf("[TIME] %s  (%04d-%02d-%02d %02d:%02d:%02d UTC)\n",
-                clockOk ? "SNTP" : "build-time fallback",
-                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-                utc.tm_hour, utc.tm_min, utc.tm_sec);
-  if (!clockOk) {
-    Serial.println("[TIME] warning: SNTP failed; if the broker cert is newer than this build the handshake will fail");
-  }
-
-  // 2) Start the mesh as the gateway. It consumes broadcasts for ID 0 and sends beacons.
-  Mesh::setDeviceKey(API_KEY);
-  Mesh::beginGateway(onMeshMessage);
-  Mesh::setBeacon(maxHops, false);
-
-  // 3) MQTT: reports carry every sensor of a node, and the server may push a
-  //    field-wide threshold set, so leave room in both directions.
-  wifiClient.setCACert(MQTT_CA_CERT);   // pin the private CA
-  wifiClient.setHandshakeTimeout(10);   // seconds; keep the mesh from stalling long
-  mqtt.setBufferSize(8192);
-  mqtt.setServer(mqttHost, mqttPort);
-  mqtt.setCallback(onMqtt);
+  // Initialize network state machine
+  netState = NetState::IDLE;
 }
 
 void loop() {
   uint32_t now = millis();
 
+  // Feed the task watchdog (must be called regularly)
+  esp_task_wdt_reset();
+
+  // Run network state machine (WiFi → SNTP → ready)
+  bool netReady = runNetStateMachine(now);
+
   metaLoop(now);                                           // apply/commit/rollback meta config
-  ensureWifi(now);
+
+  if (!netReady) return;  // wait for WiFi + time before starting mesh/MQTT
+
+  // Initialize mesh and MQTT once network is ready (idempotent)
+  static bool meshStarted = false;
+  if (!meshStarted) {
+    // Stable client id per board so two gateways never kick each other off.
+    uint8_t mac[6];
+    WiFi.macAddress(mac);
+    snprintf(mqttClientId, sizeof(mqttClientId), "ioseeds-gw-%02X%02X%02X",
+             mac[3], mac[4], mac[5]);
+
+    // 2) Start the mesh as the gateway. It consumes broadcasts for ID 0 and sends beacons.
+    Mesh::setDeviceKey(API_KEY);
+    Mesh::beginGateway(onMeshMessage);
+    Mesh::setBeacon(maxHops, false);
+
+    // 3) MQTT: reports carry every sensor of a node, and the server may push a
+    //    field-wide threshold set, so leave room in both directions.
+    wifiClient.setCACert(MQTT_CA_CERT);   // pin the private CA
+    wifiClient.setHandshakeTimeout(10);   // seconds; keep the mesh from stalling long
+    mqtt.setBufferSize(8192);
+    mqtt.setServer(mqttHost, mqttPort);
+    mqtt.setCallback(onMqtt);
+
+    meshStarted = true;
+  }
+
   ensureMqtt(now);
   mqtt.loop();
   Mesh::loop();                                            // receive, repeat, beacon, transmit

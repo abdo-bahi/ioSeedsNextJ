@@ -26,6 +26,10 @@ export const irrigationFieldRouter = router({
         isActive:  true,
         pairingMaxSeconds: true,
         fk_FarmingUnit:  true,
+        // Gateway meta config
+        gatewayWifiSsid: true,
+        gatewayMetaVersion: true,
+        gatewayReportedMetaVersion: true,
         mcu: {                              
           select: {
             id: true,                      
@@ -70,6 +74,10 @@ export const irrigationFieldRouter = router({
         fk_FarmingUnit:  f.fk_FarmingUnit,
         mcuCount,
         avgMoisture,
+        // Gateway meta config
+        gatewayWifiSsid: f.gatewayWifiSsid,
+        gatewayMetaVersion: f.gatewayMetaVersion,
+        gatewayReportedMetaVersion: f.gatewayReportedMetaVersion,
       }
     })
   }),

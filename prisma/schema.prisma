@@ -322,6 +322,8 @@ model Sensor {
 
   @@unique([fk_mcu, name])
   @@unique([fk_mcu, meshSensorId])
+  @@index([fk_mcu, meshSensorId])
+  @@index([fk_mcu, isActive])
 }
 
 model Actuator {
@@ -355,6 +357,8 @@ model Actuator {
 
   @@unique([fk_mcu, name])
   @@unique([fk_mcu, meshActuatorId])
+  @@index([fk_mcu, meshActuatorId])
+  @@index([fk_mcu, isActive])
   threshold Threshold[]
 }
 
@@ -603,6 +607,24 @@ model MeshFrameReplay {
 
   @@unique([fieldId, mcuId, counter])
   @@index([createdAt])
+}
+
+// Dead letter queue for mesh frames that failed processing.
+// Allows inspection, manual replay, and debugging of persistent failures.
+model MeshFrameDeadLetter {
+  id          String   @id @default(cuid())
+  fieldId     String
+  mcuId       String   // meshId as string
+  counter     Int
+  payload     Json     // the original mesh/up payload
+  error       String   // error message from the failed handler
+  attempts    Int      @default(0)
+  createdAt   DateTime @default(now())
+  lastAttempt DateTime @default(now())
+
+  @@index([fieldId, mcuId, counter])
+  @@index([createdAt])
+  @@index([attempts])
 }
 
 enum NotifChannel {

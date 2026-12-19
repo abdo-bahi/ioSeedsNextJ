@@ -5,6 +5,13 @@ import { syncThresholdsToGateway } from "./device-sync"
 import { audit } from "../../lib/audit"
 import { assertCan } from "@/lib/permissions"
 
+// Threshold action: { actuatorId: string, state: boolean }
+const ThresholdActionSchema = z.object({
+  actuatorId: z.string().min(1),
+  state: z.boolean(),
+});
+const ThresholdActionsSchema = z.array(ThresholdActionSchema).max(8).optional();
+
 // Resolve the irrigation field a threshold lives on (via its actuator + MCU)
 async function resolveFieldByActuator(fk_actuator: string | null | undefined): Promise<string> {
   if (!fk_actuator) return ""
@@ -69,7 +76,7 @@ export const thresholdRouter = router({
       sensorIds:      z.array(z.string()).optional(),
       aggregation:    z.string().optional(),
       divisor:        z.number().optional(),
-      actions:        z.any().optional(),
+      actions:        ThresholdActionsSchema,
       minValue:       z.number().nullable().optional(),
       maxValue:       z.number().nullable().optional(),
       minValueAction: z.boolean().nullable().optional(),
@@ -123,7 +130,7 @@ export const thresholdRouter = router({
       sensorIds:      z.array(z.string()).optional(),
       aggregation:    z.string().optional(),
       divisor:        z.number().optional(),
-      actions:        z.any().optional(),
+      actions:        ThresholdActionsSchema,
       minValue:       z.number().nullable().optional(),
       maxValue:       z.number().nullable().optional(),
       minValueAction: z.boolean().nullable().optional(),
