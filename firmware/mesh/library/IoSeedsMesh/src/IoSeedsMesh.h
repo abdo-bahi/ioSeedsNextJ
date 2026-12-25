@@ -52,7 +52,8 @@ enum Type : uint8_t {
   MSG_PAIR_OK,      // gateway -> node : accepted, carries the first config
   MSG_CONFIG,       // gateway -> node : new settings                      (acknowledged)
   MSG_COMMAND,      // gateway -> node : actuator command                  (acknowledged)
-  MSG_ACK           // node -> gateway : confirms COMMAND / CONFIG / PAIR_OK
+  MSG_ACK,          // node -> gateway : confirms COMMAND / CONFIG / PAIR_OK
+  MSG_SCHEDULES     // gateway -> node : schedule list for this MCU        (acknowledged)
 };
 
 // How a node reads a sensor. The server stores this on SensorType.meshDriver
@@ -134,6 +135,29 @@ struct __attribute__((packed)) ReportPayload {
 struct __attribute__((packed)) CommandPayload { uint16_t cmdId; uint8_t actuatorId; uint8_t action; };      // action: 1 = open/on, 0 = close/off
 struct __attribute__((packed)) AckPayload     { uint8_t forType; uint16_t refId; uint8_t result; };   // refId = cmdId / config version; result 0 = ok
 
+// ── Schedules (gateway -> node) ─────────────────────────────────────────
+// One schedule entry. The node stores these and triggers actuators locally.
+// weekDays bitmask: bit 0 = Sunday, bit 1 = Monday, ..., bit 6 = Saturday.
+// repeatEveryDays: 0 = no repeat, N = repeat every N days from startDate.
+// flags: bit 0 = isActive, bit 1 = toggleAtThresholds.
+struct __attribute__((packed)) ScheduleEntry {
+  uint16_t scheduleId;      // DB ID for ACK
+  uint8_t  actuatorId;      // meshActuatorId (1..255)
+  uint16_t duration;        // minutes to run the actuator
+  uint8_t  startHour;       // 0-23 (UTC)
+  uint8_t  startMin;        // 0-59 (UTC)
+  uint8_t  weekDays;        // bitmask: bit 0=Sun, bit 1=Mon, ..., bit 6=Sat
+  uint8_t  repeatEveryDays; // 0 = no repeat, N = repeat every N days
+  uint8_t  flags;           // bit 0 = isActive, bit 1 = toggleAtThresholds
+};
+
+#define MAX_SCHEDULES 8
+
+struct __attribute__((packed)) SchedulePayload {
+  uint8_t count;
+  ScheduleEntry entries[MAX_SCHEDULES];
+};
+
 static_assert(sizeof(Header) == 22, "Header size");
 static_assert(sizeof(SensorDef) == 3, "SensorDef size");
 static_assert(sizeof(ConfigPayload) == 45, "ConfigPayload size");
@@ -141,6 +165,8 @@ static_assert(sizeof(HelloPayload) == 7, "HelloPayload size");
 static_assert(sizeof(PairOkPayload) == 51, "PairOkPayload size");
 static_assert(sizeof(ReportItem) == 6, "ReportItem size");
 static_assert(sizeof(ReportPayload) == 50, "ReportPayload size");
+static_assert(sizeof(ScheduleEntry) == 10, "ScheduleEntry size");
+static_assert(sizeof(SchedulePayload) == 81, "SchedulePayload size");
 
 typedef void (*Handler)(const Message &msg);
 

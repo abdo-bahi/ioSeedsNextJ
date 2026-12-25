@@ -217,6 +217,22 @@ void onMeshMessage(const Mesh::Message &m) {
       break;
     }
 
+    case Mesh::MSG_SCHEDULES: {                            // schedule list from the server
+      if (state != ACTIVE || m.h.len < sizeof(Mesh::SchedulePayload)) return;
+      Mesh::SchedulePayload sp = *(const Mesh::SchedulePayload *)m.payload;
+      Serial.printf("[SCHED] received %u schedule(s)\n", sp.count);
+      for (uint8_t i = 0; i < sp.count && i < Mesh::MAX_SCHEDULES; i++) {
+        const Mesh::ScheduleEntry &e = sp.entries[i];
+        Serial.printf("  [%u] actuator=%u duration=%umin start=%02u:%02u weekDays=0x%02X repeat=%u flags=0x%02X\n",
+                      e.scheduleId, e.actuatorId, e.duration, e.startHour, e.startMin,
+                      e.weekDays, e.repeatEveryDays, e.flags);
+      }
+      // TODO: Store schedules in flash and implement local scheduling logic
+      // For now, just acknowledge receipt
+      sendAck(Mesh::MSG_SCHEDULES, sp.count, 0);           // result 0 = ok
+      break;
+    }
+
     default:
       break;
   }

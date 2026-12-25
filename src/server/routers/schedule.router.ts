@@ -3,6 +3,7 @@ import { z } from "zod";
 import { protectedProc, publicProc, router } from "../trpc";
 import { prisma } from "../../../prisma/lib/prisma";
 import { publishToMCU } from "@/lib/mqtt-publish";
+import { meshTopic } from "@/lib/mesh-config";
 import { audit } from "../../lib/audit";
 import { assertCan } from "@/lib/permissions";
 
@@ -44,6 +45,9 @@ async function getMCUSchedulesPayload(mcuId: string) {
       repeatEveryDays: true,
       toggleAtThresholds: true,
       fk_actuator: true,
+      actuator: {
+        select: { meshActuatorId: true },
+      },
     },
   });
 
@@ -59,6 +63,7 @@ async function getMCUSchedulesPayload(mcuId: string) {
     repeatEveryDays: s.repeatEveryDays,
     toggleAtThresholds: s.toggleAtThresholds,
     actuatorId: s.fk_actuator,
+    meshActuatorId: s.actuator?.meshActuatorId ?? null,
   }));
 }
 
@@ -82,23 +87,36 @@ async function getMCUContext(mcuId: string) {
   };
 }
 
-// Publish all schedules for an MCU
+// Publish all schedules for an MCU via mesh/down (gateway forwards to target MCU)
 async function syncSchedulesToMCU(mcuId: string) {
   const ctx = await getMCUContext(mcuId);
   if (!ctx) return;
-
+26
   const schedules = await getMCUSchedulesPayload(mcuId);
 
+  // Get the MCU's meshId to address the target node
+  const mcu = await prisma.mCU.findUnique({
+    where: { id: mcuId },
+    select: { meshId: true },
+  });
+
+  if (!mcu || mcu.meshId == null) {
+    console.warn(`⚠️  Cannot sync schedules to MCU ${mcuId}: no meshId`);
+    return;
+  }
+
+  // Publish on mesh/down with cmd: "schedules" — gateway forwards to target MCU
   await publishToMCU(
-    `irrigation/${ctx.farmId}/${ctx.fieldId}/${ctx.mcuId}/schedules`,
+    meshTopic(ctx.farmId, ctx.fieldId),
     {
-      commandId: `schedules-${Date.now()}`,
+      cmd: "schedules",
+      id: mcu.meshId, // target MCU's mesh ID
       schedules, // full list — MCU replaces its entire schedule list
     },
-    { retain: true }
+    { retain: false } // schedules are not retained (they change frequently)
   );
 
-  console.log(`📤 Synced ${schedules.length} schedules to MCU ${mcuId}`);
+  console.log(`📤 Synced ${schedules.length} schedules to MCU ${mcuId} (meshId=${mcu.meshId})`);
 }
 
 export const scheduleRouter = router({

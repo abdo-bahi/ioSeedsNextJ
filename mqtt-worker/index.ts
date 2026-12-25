@@ -1421,6 +1421,10 @@ async function handleMeshAck(mcu: MeshMCU, data: MQTTData) {
   }
 
   if (forType === MESH_ACK.PAIR_OK) return; // nothing to store
+  if (forType === MESH_ACK.SCHEDULES) {
+    console.log(`✅ Mesh ACK: schedules (${refId} entries) received by meshId=${mcu.meshId}`);
+    return;
+  }
 
   if (forType !== MESH_ACK.COMMAND) {
     console.warn(

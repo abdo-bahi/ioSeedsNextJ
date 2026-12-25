@@ -389,6 +389,7 @@ void onMeshMessage(const Mesh::Message &m) {
       if (p->forType == Mesh::MSG_PAIR_OK)      forName = "pair_ok";
       else if (p->forType == Mesh::MSG_CONFIG)  forName = "config";
       else if (p->forType == Mesh::MSG_COMMAND) forName = "command";
+      else if (p->forType == Mesh::MSG_SCHEDULES) forName = "schedules";
 
       doc["type"]    = "ack";
       doc["forType"] = forName;
@@ -749,6 +750,53 @@ void onMqtt(char *topic, byte *payload, unsigned int length) {
     Mesh::sendMessage(Mesh::MSG_COMMAND, id, &p, sizeof(p));
     Serial.printf("[DOWN] command %u (actuator %u, action %u) -> node %u\n",
                   p.cmdId, p.actuatorId, p.action, id);
+
+  } else if (!strcmp(cmd, "schedules")) {
+    // Schedules for a specific MCU. The gateway forwards them via MSG_SCHEDULES.
+    Mesh::SchedulePayload sp;
+    memset(&sp, 0, sizeof(sp));
+    uint8_t count = 0;
+    for (JsonVariant v : doc["schedules"].as<JsonArray>()) {
+      if (count >= Mesh::MAX_SCHEDULES) break;
+      JsonObject s = v.as<JsonObject>();
+      Mesh::ScheduleEntry &e = sp.entries[count];
+      // Parse the schedule entry
+      e.actuatorId = s["meshActuatorId"] | 0;
+      e.duration   = s["duration"] | 0;
+      // Parse startAt (ISO string "1970-01-01T06:00:00.000Z") -> hour/min
+      const char *startAt = s["startAt"] | "";
+      if (startAt[0]) {
+        // Extract hour and minute from ISO string
+        int hh = 0, mm = 0;
+        if (sscanf(startAt, "1970-01-01T%02d:%02d", &hh, &mm) == 2) {
+          e.startHour = hh;
+          e.startMin  = mm;
+        }
+      }
+      // Parse weekDays array -> bitmask
+      e.weekDays = 0;
+      for (JsonVariant wd : s["weekDays"].as<JsonArray>()) {
+        const char *day = wd | "";
+        if (!strcmp(day, "SUNDAY"))    e.weekDays |= (1 << 0);
+        else if (!strcmp(day, "MONDAY"))    e.weekDays |= (1 << 1);
+        else if (!strcmp(day, "TUESDAY"))   e.weekDays |= (1 << 2);
+        else if (!strcmp(day, "WEDNESDAY")) e.weekDays |= (1 << 3);
+        else if (!strcmp(day, "THURSDAY"))  e.weekDays |= (1 << 4);
+        else if (!strcmp(day, "FRIDAY"))    e.weekDays |= (1 << 5);
+        else if (!strcmp(day, "SATURDAY"))  e.weekDays |= (1 << 6);
+      }
+      e.repeatEveryDays = s["repeatEveryDays"] | 0;
+      // flags: bit 0 = isActive, bit 1 = toggleAtThresholds
+      e.flags = 0;
+      if (s["isActive"] | false) e.flags |= 0x01;
+      if (s["toggleAtThresholds"] | false) e.flags |= 0x02;
+      // scheduleId: use a counter (the DB ID is a string, we use a local counter)
+      e.scheduleId = count + 1;
+      count++;
+    }
+    sp.count = count;
+    Mesh::sendMessage(Mesh::MSG_SCHEDULES, id, &sp, sizeof(sp));
+    Serial.printf("[DOWN] schedules: %u entries -> node %u\n", count, id);
 
   } else if (!strcmp(cmd, "thresholds")) {
     thrCount = 0;

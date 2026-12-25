@@ -12,6 +12,7 @@ export const MESH_ACK = {
   PAIR_OK: "pair_ok",
   CONFIG: "config",
   COMMAND: "command",
+  SCHEDULES: "schedules",
 } as const;
 
 export type MeshAckName = (typeof MESH_ACK)[keyof typeof MESH_ACK];

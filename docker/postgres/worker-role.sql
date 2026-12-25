@@ -59,7 +59,8 @@ GRANT SELECT ON
   "Notification",
   "DeviceConnectionLog",
   "EnvironmentData",
-  "Threshold"
+  "Threshold",
+  "Schedule"
 TO :"worker_user";
 
 -- Only the two columns notify() needs from a user (never the password/session fields).
