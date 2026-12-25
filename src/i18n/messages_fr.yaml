@@ -662,6 +662,20 @@ notifications:
     title:        "Notifications"
     markAll:      "Tout lire"
     empty:        "Aucune notification"
+    history:      "Voir l'historique"
+  history:
+    title:        "Historique des notifications"
+    subtitle:     "Suivez toutes les alertes, y compris les seuils atteints, lues et non lues."
+    loading:      "Chargement..."
+    empty:        "Aucune notification dans l'historique"
+    unread:       "Non lue"
+    markRead:     "Marquer comme lue"
+    markUnread:   "Marquer comme non lue"
+    loadMore:     "Afficher plus"
+    filters:
+      all:        "Toutes"
+      threshold:  "Seuils"
+      unread:     "Non lues"
 
 # ── Statistics ────────────────────────────────────────────────────
 statistics:

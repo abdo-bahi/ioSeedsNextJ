@@ -1,9 +1,10 @@
 "use client"
 
 import { useState } from "react"
-import { Bell, Check, CheckCheck } from "lucide-react"
+import { Bell, Check, CheckCheck, History } from "lucide-react"
 import { trpc } from "@/lib/trpc/client"
 import { useSSE } from "@/lib/use-sse"
+import { NotificationHistoryDialog } from "@/components/dashboard/NotificationHistoryDialog"
 import {
   Popover,
   PopoverContent,
@@ -12,9 +13,19 @@ import {
 import { Button } from "@/components/ui/button"
 import { t, formatRelative } from "@/i18n"
 
+type NotificationRow = {
+  id: string
+  type: string
+  title: string
+  message: string
+  isRead: boolean
+  createdAt: Date | string
+}
+
 export function NotificationBell() {
   const utils = trpc.useUtils()
   const [open, setOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
 
   const { data: notifications } = trpc.notification.getUnread.useQuery()
 
@@ -30,12 +41,14 @@ export function NotificationBell() {
   useSSE({
     notification: () => {
       utils.notification.getUnread.invalidate()
+      utils.notification.getAll.invalidate()
     },
   })
 
   const count = notifications?.length ?? 0
 
   return (
+    <>
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
         render={
@@ -85,7 +98,7 @@ export function NotificationBell() {
             </div>
           )}
 
-          {notifications?.map((n:any) => (
+          {notifications?.map((n: NotificationRow) => (
             <div
               key={n.id}
               className="flex gap-3 px-4 py-3 border-b border-[#F0F7F3] hover:bg-canvas cursor-pointer"
@@ -114,7 +127,27 @@ export function NotificationBell() {
           ))}
         </div>
 
+        {/* Footer: full history (read + unread, including threshold alerts) */}
+        <div className="border-t border-border p-2">
+          <button
+            onClick={() => {
+              setOpen(false)
+              setHistoryOpen(true)
+            }}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[12px] font-medium text-primary transition-colors hover:bg-green-soft"
+          >
+            <History className="h-3.5 w-3.5" />
+            {t("notifications.bell.history")}
+          </button>
+        </div>
+
       </PopoverContent>
     </Popover>
+
+    <NotificationHistoryDialog
+      open={historyOpen}
+      onOpenChange={setHistoryOpen}
+    />
+    </>
   )
 }

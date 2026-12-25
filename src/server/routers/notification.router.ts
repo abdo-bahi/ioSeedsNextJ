@@ -3,6 +3,7 @@ import { protectedProc, router } from "../trpc"
 import { prisma } from "../../../prisma/lib/prisma"
 
 const ChannelZ = z.enum(["INAPP", "EMAIL", "BOTH", "NONE"])
+const HistoryFilterZ = z.enum(["ALL", "THRESHOLD", "UNREAD"])
 
 export const notificationRouter = router({
 
@@ -18,12 +19,22 @@ export const notificationRouter = router({
 
   // ── Get all (with pagination) ─────────────────────────────────
   getAll: protectedProc
-    .input(z.object({ skip: z.number().default(0) }))
+    .input(z.object({
+      skip:   z.number().int().min(0).default(0),
+      take:   z.number().int().min(1).max(200).default(30),
+      filter: HistoryFilterZ.default("ALL"),
+    }))
     .query(async ({ ctx, input }) => {
       return prisma.notification.findMany({
-        where:   { fk_user: ctx.user.id },
+        where: {
+          fk_user: ctx.user.id,
+          ...(input.filter === "UNREAD" ? { isRead: false } : {}),
+          ...(input.filter === "THRESHOLD"
+            ? { type: { in: ["MIN_THRESHOLD", "MAX_THRESHOLD"] } }
+            : {}),
+        },
         orderBy: { createdAt: "desc" },
-        take:    30,
+        take:    input.take,
         skip:    input.skip,
       })
     }),
@@ -35,6 +46,16 @@ export const notificationRouter = router({
       return prisma.notification.updateMany({
         where: { id: input.id, fk_user: ctx.user.id },
         data:  { isRead: true },
+      })
+    }),
+
+  // ── Mark as unread ────────────────────────────────────────────
+  markUnread: protectedProc
+    .input(z.object({ id: z.string() }))
+    .mutation(async ({ ctx, input }) => {
+      return prisma.notification.updateMany({
+        where: { id: input.id, fk_user: ctx.user.id },
+        data:  { isRead: false },
       })
     }),
 
